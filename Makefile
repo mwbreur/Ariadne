@@ -115,6 +115,9 @@ KNOWPOD := src/context/recall.cpp src/context/maze.cpp src/context/deck.cpp $(NE
 src/core/default_config.cpp: examples/ariadne/config.yaml
 	{ printf 'namespace dd {\nnamespace core {\nconst char* default_config() {\n    return R"DDCFG('; cat $<; printf ')DDCFG";\n}\n}  // namespace core\n}  // namespace dd\n'; } > $@.tmp.$$$$ && mv $@.tmp.$$$$ $@
 
+$(BUILD)/dd_path_walk_tests: src/core/path.cpp tests/core_path_walk_test.cpp
+	$(CXX) $(CXXFLAGS) src/core/path.cpp tests/core_path_walk_test.cpp -o $(BUILD)/dd_path_walk_tests
+
 $(BUILD)/dd_home_tests: $(CORE) $(COREHOME) $(HOMEINIT) include/dd/core/home.hpp tests/core_home_test.cpp
 	$(CXX) $(CXXFLAGS) $(CORE) $(COREHOME) $(HOMEINIT) tests/core_home_test.cpp -o $(BUILD)/dd_home_tests
 
@@ -580,6 +583,7 @@ TEST_BINS := $(BUILD)/dd_tests \
   $(BUILD)/dd_context_tests \
   $(BUILD)/dd_maze_tests \
   $(BUILD)/dd_json_tests \
+  $(BUILD)/dd_path_walk_tests \
   $(BUILD)/dd_home_tests \
   $(BUILD)/dd_snap_cell_tests \
   $(BUILD)/dd_park_tests \
