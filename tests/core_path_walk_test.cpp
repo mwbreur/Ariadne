@@ -24,7 +24,7 @@ int main() {
     }
 
     std::error_code link_ec;
-    fs::create_directory_symlink(outside, root / "outside-link", link_ec);
+    fs::create_directory_symlink(fs::path("../outside"), root / "outside-link", link_ec);
     if (link_ec) {
         fs::remove_all(base);
         std::cerr << "SKIP: directory symlinks unavailable: " << link_ec.message() << '\n';
