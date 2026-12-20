@@ -46,13 +46,20 @@ void walk(const std::filesystem::path& root,
             auto lt = std::filesystem::symlink_status(entry, lec);
             if (lec) continue;
 
-            bool is_dir = std::filesystem::is_directory(entry);
-            bool is_link = std::filesystem::is_symlink(entry);
-
-            bool recurse = is_dir ||
-                           (is_link && opts.follow_symlinks &&
-                            std::filesystem::is_directory(
-                                std::filesystem::read_symlink(entry, ec)));
+            const bool is_link = std::filesystem::is_symlink(lt);
+            bool recurse = false;
+            if (is_link) {
+                if (opts.follow_symlinks) {
+                    // status(entry) follows the link relative to its parent directory.
+                    // read_symlink(entry) alone returns a target path that may be relative
+                    // to the link's parent, not the process working directory.
+                    std::error_code target_ec;
+                    const auto target_status = std::filesystem::status(entry, target_ec);
+                    recurse = !target_ec && std::filesystem::is_directory(target_status);
+                }
+            } else {
+                recurse = std::filesystem::is_directory(lt);
+            }
             if (recurse) {
                 std::error_code vec;
                 auto canon = std::filesystem::canonical(entry, vec);
