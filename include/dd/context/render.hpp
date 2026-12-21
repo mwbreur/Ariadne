@@ -79,6 +79,7 @@ public:
     // Server tokens per chars/4 token, learned from the last call.
     void note_ratio(long real_tokens, long estimated_tokens);
     double ratio() const { return ratio_; }
+    void set_context_length(long n) { p_.context_length = n; }
     long budget_chars(int siblings) const;
 
     static constexpr const char* kResultCut = "[[RESULT CUT";

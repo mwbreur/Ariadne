@@ -1688,6 +1688,8 @@ int main(int argc, char** argv) {
     // ---- the transport ----
     dd::tools::interrupt::bind(&agent.interrupt_requested);   // the flag Esc and a signal flip
     llm.base_url = base_url;
+    const bool model_env_pinned = (std::getenv("DD_MODEL") && *std::getenv("DD_MODEL"));
+    if (!model_env_pinned && !ep.info().model.empty()) model = ep.info().model;
     llm.model = model;
     llm.api_key = api_key;
     // App attribution: the three headers a provider that files usage by app (OpenRouter) keys an
@@ -2015,17 +2017,32 @@ int main(int argc, char** argv) {
     }
 
     const int tool_count = static_cast<int>(reg.get_all_tool_names().size());
-    {
+    auto push_server_info = [&](const dd::context::ServerInfo& si) {
+        if (!model_env_pinned && !si.model.empty()) {
+            model = si.model;
+            llm.model = si.model;
+        }
+        const auto cur_efforts = ep.efforts();
+        int cur = effort.load(std::memory_order_relaxed);
+        if (cur >= 0) {
+            auto ok_eff = [&](int idx) {
+                return idx >= 0 && std::find(cur_efforts.begin(), cur_efforts.end(), kEfforts[idx]) != cur_efforts.end();
+            };
+            while (cur > 0 && !ok_eff(cur)) --cur;
+            if (ok_eff(cur)) effort.store(cur, std::memory_order_relaxed);
+        }
         dd::ui::Info info;
-        info.model = !ep.info().model.empty() ? ep.info().model : model;
+        info.model = (!model_env_pinned && !si.model.empty()) ? si.model : model;
         info.endpoint = base_url;
-        info.effort = effort_label(effort.load());
+        info.effort = effort_label(effort.load(std::memory_order_relaxed));
         info.tools = tool_count;
         info.max_turns = max_iterations;
-        info.n_ctx = ep.info().n_ctx;
+        info.n_ctx = si.n_ctx;
         info.sources = sources;
         scene.set_info(info);
-    }
+    };
+    push_server_info(ep.info());
+    engine.on_server_change = push_server_info;
     scene.on_verbosity = pair_log_level;
     // The skin slider rides the Options tab: the roster is the build's palettes plus any file the
     // operator carries; applying one resolves file first, then the roster — the boot's own order.
@@ -2123,7 +2140,7 @@ int main(int argc, char** argv) {
             scene.turn_begin();
             flush_inline();
             dd::tools::interrupt::clear();
-            try { agent.run(msg); }
+            try { engine.check_server(true); agent.run(msg); }
             catch (const std::exception& ex) {
                 if (!g_sig.load()) scene.error(std::string("agent: ") + ex.what());
                 failed = true;
@@ -2243,6 +2260,7 @@ int main(int argc, char** argv) {
         worker = std::thread([&, prompt] {
             bool ok = false;
             try {
+                engine.check_server(true);
                 agent.run(prompt);
                 ok = true;
             } catch (const std::exception& ex) {

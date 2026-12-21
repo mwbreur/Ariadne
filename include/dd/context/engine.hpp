@@ -127,7 +127,9 @@ public:
     const Session& session() const { return *session_; }
     double ratio() const { return render_.ratio(); }   // server tokens per chars/4, as measured
 
-    std::function<void(const std::string&)> on_note;      // any thread
+    std::function<void(const std::string&)> on_note;
+    std::function<void(const ServerInfo&)> on_server_change;  // fired when model, window, backend, or slots change
+    void check_server(bool force = false) { repoll_window(force); }      // any thread
     std::function<void(const TapeStats&)> on_stats;
     std::function<void(bool)> on_recall;                  // a turn recall started / ended
     // what a turn recall brought, and its one-line summary; unset: the summary goes to on_note
@@ -210,7 +212,11 @@ private:
     long prefix_tokens(double ratio) const;   // system prompt + tools array
     long epoch_tokens(const std::vector<ItemPtr>& base, double ratio) const;   // a new epoch, as the server counts it
     std::atomic<long> window_seen_{0};   // the window a refusal named, for a server that does not report it
-    long long last_repoll_ms_ = 0;       // when /props was last re-read, so the tick cannot storm it
+    long long last_repoll_ms_ = 0;       // when /props + /v1/models was last re-read, so the tick cannot storm it
+    std::string last_model_;
+    std::string last_backend_;
+    int last_slots_ = 0;
+    bool last_strata_ = false;
     int skipped_gen_ = -1;   // the epoch whose rebase could not make room (said once)
 };
 
