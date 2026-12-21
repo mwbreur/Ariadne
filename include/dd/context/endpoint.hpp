@@ -32,10 +32,12 @@ HostKind classify_host(const std::string& base_url);
 struct ServerInfo {
     bool local = false;      // a llama-server / Strata we may probe: loopback, or a private host that answered /props like one
     bool reachable = false;  // /props answered
+    bool models_ok = false;  // /v1/models answered
     bool strata = false;     // one conversation at a time: parks instead of slots
     int slots = 1;
     long n_ctx = 0;
-    std::string chat_template, build, model;
+    std::string chat_template, build, model, backend;
+    core::Json gen_params;   // /props default_generation_settings.params when present
     // The live shared K/V pool, when the server reports one (limbo does; llama-server and Strata do not).
     // positions: what the pool holds for ALL slots and ALL clients; free: how much no slot has taken.
     long pool_positions = 0;
@@ -59,7 +61,7 @@ public:
     // POST used by erase(); tests replace it the same way, so a watermark reclaim is observable.
     std::function<net::Response(const std::string& url, const std::string& body, long timeout_ms)> http_post;
 
-    const ServerInfo& probe();                   // /props + /slots; a private host stays remote unless /props answers like llama-server
+    const ServerInfo& probe();                   // /props + /v1/models + /health + /slots (engine-agnostic)
     const ServerInfo& info() const { return info_; }
     bool multi_slot() const { return info_.local && info_.slots >= 2; }
     // One conversation at a time (a one-slot Strata): a second one parks the

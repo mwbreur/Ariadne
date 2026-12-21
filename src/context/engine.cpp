@@ -267,6 +267,10 @@ TapeEngine::TapeEngine(EngineConfig cfg, std::string system_prompt, Endpoint& ep
       llm_(llm), spill_root_(std::move(spill_root)), session_(std::make_unique<Session>(Session::new_id())),
       spill_(std::make_unique<Spill>(spill_root_ + "/" + session_->id())),
       render_(cfg.render, [m = mem_] { return m && m->up(); }, [this](Item& it) { soak(it); }, spill_.get()) {
+    last_model_ = ep_.info().model;
+    last_backend_ = ep_.info().backend;
+    last_slots_ = ep_.info().slots;
+    last_strata_ = ep_.info().strata;
     Spill::sweep(spill_root_);
     publish();
 }
@@ -368,8 +372,17 @@ TapeStats TapeEngine::compute_stats() const {
     s.rebase_last = rebase_last_;
     s.level = level(tokens_);
     s.prep = prep_running_.load() ? "warming" : ready_.load() ? "ready" : "";
-    s.server = !ep_.info().local ? "remote"
-               : (ep_.info().strata ? "strata ×" : "llama ×") + std::to_string(ep_.info().slots);
+    {
+        const auto& si = ep_.info();
+        if (!si.local) {
+            s.server = !si.backend.empty() ? si.backend : "remote";
+        } else {
+            const std::string name = si.strata ? "strata"
+                                   : !si.backend.empty() ? (si.backend == "llamacpp" ? "llama" : si.backend)
+                                   : "llama";
+            s.server = name + " ×" + std::to_string(si.slots);
+        }
+    }
     s.visible = deck_.visible() + (deck_.active() ? 3 : 0);
     s.deferred = deck_.deferred();
     s.main_slot = ep_.main_slot();
@@ -497,15 +510,44 @@ void TapeEngine::begin_turn(const std::string& user_message) {
 void TapeEngine::repoll_window(bool force) {
     const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (!force && now - last_repoll_ms_ < 60000) return;
+    if (!force && now - last_repoll_ms_ < 15000) return;
     last_repoll_ms_ = now;
     const long before = window();
+    const std::string before_model = last_model_;
+    const std::string before_backend = last_backend_;
+    const int before_slots = last_slots_;
+    const bool before_strata = last_strata_;
+
     ep_.probe();
+    const auto& si = ep_.info();
     const long after = window();
-    if (after > 0 && after != before) {
+    const bool win_changed = (after > 0 && after != before);
+    const bool model_changed = (!si.model.empty() && si.model != before_model);
+    const bool engine_changed = (si.backend != before_backend || si.slots != before_slots || si.strata != before_strata);
+
+    if (win_changed) {
         window_seen_.store(0, std::memory_order_relaxed);   // the live probe outranks anything a refusal named
-        note("server window " + (before > 0 ? thousands(before) + " → " : std::string("unknown → ")) +
-             thousands(after) + ": watermarks re-anchored (rebase at " + thousands(rebase_at()) + ")");
+        cfg_.render.context_length = after;
+        render_.set_context_length(after);
+    }
+    if (win_changed || model_changed || engine_changed) {
+        last_model_ = si.model;
+        last_backend_ = si.backend;
+        last_slots_ = si.slots;
+        last_strata_ = si.strata;
+        if (win_changed || model_changed) {
+            std::string msg = "server updated: ";
+            if (model_changed)
+                msg += (before_model.empty() ? std::string("unknown") : before_model) + " → " + si.model;
+            else
+                msg += "window";
+            if (win_changed)
+                msg += " (" + (before > 0 ? thousands(before) + " → " : std::string("unknown → ")) + thousands(after) + ")";
+            msg += " · rebase at " + thousands(rebase_at());
+            note(msg);
+        }
+        if (on_server_change) on_server_change(si);
+        emit();
     }
 }
 

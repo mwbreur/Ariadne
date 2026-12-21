@@ -47,36 +47,57 @@ bool ends_with(const std::string& s, const char* suffix) {
     return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
 }
 
-// What a llama-server or Strata /props carries; false: this is some other server.
+std::string clean_model_name(std::string s) {
+    if (const size_t sl = s.find_last_of("/\\"); sl != std::string::npos) s = s.substr(sl + 1);
+    if (s.size() > 5 && s.compare(s.size() - 5, 5, ".gguf") == 0) s.resize(s.size() - 5);
+    if (const size_t of = s.rfind("-of-"); of != std::string::npos && of >= 6 && s[of - 6] == '-') s.resize(of - 6);
+    return s;
+}
+
+std::string lower_copy(std::string s) {
+    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// What a llama-server, Strata, or Limbo /props carries; false: this is some other server.
 bool answers_like_llama(const net::Response& p, ServerInfo& out) {
     if (!p.ok()) return false;
     try {
         const Json j = core::json_parse(p.body);
+        if (j.type != Json::Obj) return false;
         out.reachable = true;
-        if (const Json* g = core::json_get(j, "default_generation_settings"); g && g->type == Json::Obj)
+        if (const Json* g = core::json_get(j, "default_generation_settings"); g && g->type == Json::Obj) {
             out.n_ctx = static_cast<long>(num(*g, "n_ctx"));
+            if (const Json* pr = core::json_get(*g, "params"); pr && pr->type == Json::Obj)
+                out.gen_params = *pr;
+        }
         if (out.n_ctx <= 0) out.n_ctx = static_cast<long>(num(j, "n_ctx"));
         if (const Json* t = core::json_get(j, "chat_template"); t && t->type == Json::Str) out.chat_template = t->str;
         if (const Json* bi = core::json_get(j, "build_info"); bi && bi->type == Json::Str) out.build = bi->str;
-        out.strata = out.build.rfind("Strata", 0) == 0;
+        if (out.build.rfind("Strata", 0) == 0) {
+            out.strata = true;
+            out.backend = "strata";
+        } else if (lower_copy(out.build).find("limbo") != std::string::npos) {
+            out.backend = "limbo";
+        }
         if (const Json* ts = core::json_get(j, "total_slots"); ts && ts->type == Json::Num && ts->num >= 1)
             out.slots = static_cast<int>(ts->num);
         // Limbo's /props additions (both optional; llama-server and Strata never send them):
         // "vision" says whether THIS boot decodes image parts, "pool" is the shared KV arena
         // across every slot — the watermarks scale their thresholds from it.
         if (const Json* v = core::json_get(j, "vision"); v && v->type == Json::Bool) { out.vision = v->b; out.vision_known = true; }
-        if (const Json* p = core::json_get(j, "pool"); p && p->type == Json::Obj) {
-            if (const Json* pos = core::json_get(*p, "positions"); pos && pos->type == Json::Num && pos->num > 0)
-                out.pool_positions = static_cast<long>(pos->num);
-            if (const Json* fr = core::json_get(*p, "free_positions"); fr && fr->type == Json::Num && fr->num >= 0)
-                out.pool_free = static_cast<long>(fr->num);
+        if (const Json* mod = core::json_get(j, "modalities"); mod && mod->type == Json::Obj) {
+            if (!out.vision_known) {
+                if (const Json* mv = core::json_get(*mod, "vision"); mv && mv->type == Json::Bool) { out.vision = mv->b; out.vision_known = true; }
+            }
         }
-        auto clean_model_name = [](std::string s) {
-            if (const size_t sl = s.find_last_of("/\\"); sl != std::string::npos) s = s.substr(sl + 1);
-            if (s.size() > 5 && s.compare(s.size() - 5, 5, ".gguf") == 0) s.resize(s.size() - 5);
-            if (const size_t of = s.rfind("-of-"); of != std::string::npos && of >= 6 && s[of - 6] == '-') s.resize(of - 6);
-            return s;
-        };
+        if (const Json* pl = core::json_get(j, "pool"); pl && pl->type == Json::Obj) {
+            if (const Json* pos = core::json_get(*pl, "positions"); pos && pos->type == Json::Num && pos->num > 0)
+                out.pool_positions = static_cast<long>(pos->num);
+            if (const Json* fr = core::json_get(*pl, "free_positions"); fr && fr->type == Json::Num && fr->num >= 0)
+                out.pool_free = static_cast<long>(fr->num);
+            if (out.backend.empty()) out.backend = "limbo";
+        }
         if (const Json* mp = core::json_get(j, "model_path"); mp && mp->type == Json::Str && !mp->str.empty())
             out.model = clean_model_name(mp->str);
         if (out.model.empty()) {
@@ -87,6 +108,71 @@ bool answers_like_llama(const net::Response& p, ServerInfo& out) {
         return false;
     }
     return out.n_ctx > 0 || !out.build.empty();
+}
+
+// Engine-agnostic OpenAI /v1/models reader (llama.cpp, Strata, Limbo, vLLM, Ollama, LM Studio, ...).
+void read_v1_models(const net::Response& mp, ServerInfo& out) {
+    if (!mp.ok()) return;
+    try {
+        const Json mj = core::json_parse(mp.body);
+        const Json* data = core::json_get(mj, "data");
+        if (!data || data->type != Json::Arr || data->arr.empty() || !data->arr[0] || data->arr[0]->type != Json::Obj)
+            return;
+        const Json& m0 = *data->arr[0];
+        out.models_ok = true;
+        if (const Json* id = core::json_get(m0, "id"); id && id->type == Json::Str && !id->str.empty()) {
+            const std::string cleaned = clean_model_name(id->str);
+            if (out.model.empty() && !cleaned.empty()) out.model = cleaned;
+        }
+        if (const Json* ob = core::json_get(m0, "owned_by"); ob && ob->type == Json::Str && !ob->str.empty()) {
+            const std::string low = lower_copy(ob->str);
+            if (low == "strata") {
+                out.strata = true;
+                out.backend = "strata";
+            } else if (out.backend.empty()) {
+                out.backend = low;
+            }
+        }
+        if (out.n_ctx <= 0) {
+            long ctx = 0;
+            if (const Json* meta = core::json_get(m0, "meta"); meta && meta->type == Json::Obj)
+                ctx = static_cast<long>(num(*meta, "n_ctx"));
+            if (ctx <= 0) ctx = static_cast<long>(num(m0, "max_model_len"));
+            if (ctx <= 0) ctx = static_cast<long>(num(m0, "context_length"));
+            if (ctx <= 0) ctx = static_cast<long>(num(m0, "max_context_length"));
+            if (ctx <= 0) {
+                if (const Json* lim = core::json_get(m0, "limit"); lim && lim->type == Json::Obj)
+                    ctx = static_cast<long>(num(*lim, "context"));
+            }
+            if (ctx > 0) out.n_ctx = ctx;
+        }
+    } catch (...) {}
+}
+
+void read_health(const net::Response& hp, ServerInfo& out) {
+    if (!hp.ok()) return;
+    try {
+        const Json hj = core::json_parse(hp.body);
+        if (hj.type != Json::Obj) return;
+        if (const Json* svc = core::json_get(hj, "service"); svc && svc->type == Json::Str && !svc->str.empty()) {
+            const std::string low = lower_copy(svc->str);
+            if (low == "strata") {
+                out.strata = true;
+                out.backend = "strata";
+            } else if (out.backend.empty()) {
+                out.backend = low;
+            }
+        }
+        if (out.n_ctx <= 0) {
+            long ctx = static_cast<long>(num(hj, "max_context"));
+            if (ctx <= 0) ctx = static_cast<long>(num(hj, "n_ctx"));
+            if (ctx > 0) out.n_ctx = ctx;
+        }
+        if (out.model.empty()) {
+            if (const Json* m = core::json_get(hj, "model"); m && m->type == Json::Str && !m->str.empty())
+                out.model = clean_model_name(m->str);
+        }
+    } catch (...) {}
 }
 
 }  // namespace
@@ -128,29 +214,28 @@ Endpoint::Endpoint(std::string base_url) : base_url_(std::move(base_url)) {
 
 const ServerInfo& Endpoint::probe() {
     if (root_.empty() && candidate_.empty()) return info_;
-    bool fresh = true;   // did /props answer THIS probe? stale numbers must not feed the pool snapshot
-    if (root_.empty()) {   // a LAN box is a llama-server only when it says so
-        ServerInfo found;
-        if (!answers_like_llama(http_get(candidate_ + "/props", 3000), found)) return info_;
-        info_ = found;
-        root_ = candidate_;
-        info_.local = true;
-    } else {
-        fresh = answers_like_llama(http_get(root_ + "/props", 3000), info_);
+    const std::string& target = root_.empty() ? candidate_ : root_;
+    ServerInfo found;
+    const bool fresh = answers_like_llama(http_get(target + "/props", 3000), found);
+    if (root_.empty() && fresh) root_ = candidate_;
+    found.local = !root_.empty() && fresh;
+
+    // Always inspect /v1/models when /props failed or lacked model/context/backend info.
+    if (!found.reachable || found.model.empty() || found.n_ctx <= 0 || found.backend.empty())
+        read_v1_models(http_get(target + "/v1/models", 3000), found);
+
+    // Fallback to /health when backend, model, or context is still unknown (e.g. Strata / custom servers).
+    if (!found.strata && (found.backend.empty() || found.model.empty() || found.n_ctx <= 0))
+        read_health(http_get(target + "/health", 1500), found);
+
+    // Keep the last good ServerInfo across transient outages/restarts, clearing pool_ when /props was stale.
+    if (!found.reachable && !found.models_ok && found.n_ctx <= 0) {
+        pool_ = PoolSnapshot{};
+        return info_;
     }
-    if (info_.reachable && info_.model.empty()) {
-        const net::Response mp = http_get(root_ + "/v1/models", 3000);
-        if (mp.ok()) {
-            try {
-                const Json mj = core::json_parse(mp.body);
-                if (const Json* data = core::json_get(mj, "data"); data && data->type == Json::Arr && !data->arr.empty()) {
-                    if (const Json* id = data->arr[0] ? core::json_get(*data->arr[0], "id") : nullptr; id && id->type == Json::Str && !id->str.empty())
-                        info_.model = id->str;
-                }
-            } catch (...) {}
-        }
-    }
-    const auto s = slots();
+
+    info_ = std::move(found);
+    const auto s = info_.local ? slots() : std::vector<Slot>{};
     if (!s.empty()) info_.slots = static_cast<int>(s.size());
     // The clamp runs on every probe: a server restarted with a different --slots must not
     // leave main_ pinned above the new layout (the sidekick has to fit in another slot).
