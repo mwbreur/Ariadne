@@ -32,8 +32,10 @@ inline void park(std::atomic<uint32_t>& word, uint32_t expected, std::chrono::na
     if (timeout.count() <= 0 || word.load(std::memory_order_acquire) != expected) return;
 #if defined(__linux__)
     timespec ts;   // relative, on CLOCK_MONOTONIC: what steady_clock reads
-    ts.tv_sec = static_cast<time_t>(timeout.count() / 1000000000);
-    ts.tv_nsec = static_cast<long>(timeout.count() % 1000000000);
+    constexpr int64_t kMaxWaitNs = 86400LL * 1000000000LL;   // clamp to 24h to avoid time_t / overflow issues
+    const int64_t ns = std::min<int64_t>(timeout.count(), kMaxWaitNs);
+    ts.tv_sec = static_cast<time_t>(ns / 1000000000LL);
+    ts.tv_nsec = static_cast<long>(ns % 1000000000LL);
     syscall(SYS_futex, reinterpret_cast<uint32_t*>(&word), FUTEX_WAIT_PRIVATE, expected, &ts, nullptr, 0);
 #else
     std::this_thread::sleep_for(std::min<std::chrono::nanoseconds>(timeout, std::chrono::milliseconds(2)));

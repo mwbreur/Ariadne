@@ -17,24 +17,18 @@ std::unique_ptr<LearnService> LearnService::start(ServiceOptions opt, std::strin
     }
     std::unique_ptr<LearnService> s(new LearnService());
     s->opt_ = std::move(opt);
-    // Local-first mode: if main_dir is set and different from dir, open local ledger
+    // Shared mode (default): all Ariadne instances share the same <home>/learn ledger safely
+    // via short-lived per-operation kernel flock(2) on LOCK.
     if (!s->opt_.main_dir.empty() && s->opt_.main_dir != s->opt_.dir) {
         s->ledger_ = Ledger::open_local(s->opt_.dir, s->opt_.ledger, err);
         if (!s->ledger_) {
-            // Local ledger failed — try main as fallback
-            s->ledger_ = Ledger::open(s->opt_.main_dir, s->opt_.ledger, err);
+            s->ledger_ = s->opt_.shared ? Ledger::open_shared(s->opt_.main_dir, s->opt_.ledger, err)
+                                        : Ledger::open(s->opt_.main_dir, s->opt_.ledger, err);
         }
+    } else if (s->opt_.shared) {
+        s->ledger_ = Ledger::open_shared(s->opt_.dir, s->opt_.ledger, err);
     } else {
         s->ledger_ = Ledger::open(s->opt_.dir, s->opt_.ledger, err);
-        // If main ledger is busy and we have a local dir, try local as fallback
-        if (!s->ledger_ && !s->opt_.main_dir.empty() && s->opt_.main_dir != s->opt_.dir) {
-            std::string local_err;
-            s->ledger_ = Ledger::open_local(s->opt_.main_dir, s->opt_.ledger, &local_err);
-            if (s->ledger_) {
-                // Local fallback succeeded — update dir to local for merge on exit
-                s->opt_.dir = s->opt_.main_dir;
-            }
-        }
     }
     if (!s->ledger_) return nullptr;
     s->sink_ = std::make_shared<QueueSink>();

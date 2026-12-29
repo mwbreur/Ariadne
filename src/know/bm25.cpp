@@ -85,7 +85,9 @@ Bm25f::Bm25f(std::vector<Card> cards, Bm25fParams p) : p_(p), cards_(std::move(c
             std::unordered_map<std::string, float> sum;
             for (int f = 0; f < kFields; ++f) {
                 const float norm = 1.0f - b[f] + b[f] * static_cast<float>(d.len[f]) / avg[f];
-                for (const auto& [term, tf] : d.tf[f]) sum[term] += w[f] * static_cast<float>(tf) / std::max(norm, 0.2f);
+                if (w[f] == 0.0f) continue;
+                for (const auto& [term, tf] : d.tf[f])
+                    if (tf > 0) sum[term] += w[f] * static_cast<float>(tf) / std::max(norm, 0.2f);
             }
             auto& list = weighted[static_cast<size_t>(i)];
             list.reserve(sum.size());
@@ -147,11 +149,17 @@ std::vector<Hit> Bm25f::search(const Query& q, int k) const {
         if (!ent[t]) continue;
         const auto& term = q.terms[t];
         const float idf = ent[t]->idf;
+        if (idf <= 0.0f || term.weight <= 0.0f) continue;
         ideal += static_cast<double>(term.weight) * idf * (p_.k1 + 1.0f);
         ideal_mass += static_cast<double>(term.weight) * idf;
         for (const Posting& post : ent[t]->list) {
+            if (post.tf <= 0.0f) continue;
+            const float denom = post.tf + p_.k1;
+            if (denom <= 0.0f) continue;
+            const float add = term.weight * idf * (post.tf * (p_.k1 + 1.0f)) / denom;
+            if (add <= 0.0f) continue;
             if (acc[post.doc] == 0.0f) touched.push_back(post.doc);
-            acc[post.doc] += term.weight * idf * (post.tf * (p_.k1 + 1.0f)) / (post.tf + p_.k1);
+            acc[post.doc] += add;
         }
     }
     if (ideal <= 0 || touched.empty()) return out;

@@ -341,7 +341,7 @@ static std::vector<std::pair<int, int>> strategy_exact(const std::string& conten
         std::size_t pos = content.find(pattern, start);
         if (pos == std::string::npos) break;
         m.push_back({(int)pos, (int)(pos + pattern.size())});
-        start = pos + 1;
+        start = pos + pattern.size();
     }
     return m;
 }

@@ -277,7 +277,7 @@ struct Job {
     std::atomic<int> done{0};
     std::atomic<bool> stop{false};
     std::atomic<bool> killed{false};
-    std::atomic<bool> joined{true};
+    std::atomic<int> join_state{2};   // 0 unjoined, 1 joining, 2 joined
     std::atomic<long long> started_ms{0};
     std::atomic<long long> ended_ms{0};
     std::array<Json, kDelegateMaxChildren> results;
@@ -296,11 +296,19 @@ long long now_ms() {
 }
 
 void join_job(Job& j) {
-    bool expected = false;
-    if (!j.joined.compare_exchange_strong(expected, true)) return;   // one joiner, ever
-    for (auto& t : j.workers)
-        if (t.joinable()) t.join();
-    j.workers.clear();
+    int expected = 0;
+    if (j.join_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        for (auto& t : j.workers)
+            if (t.joinable()) t.join();
+        j.workers.clear();
+        j.join_state.store(2, std::memory_order_release);
+        return;
+    }
+    // Wait until the winning joiner actually finishes joining so callers never touch results or
+    // reuse the slot while workers are still alive.
+    while (j.join_state.load(std::memory_order_acquire) == 1) {
+        std::this_thread::yield();
+    }
 }
 
 struct Pool {
@@ -341,7 +349,7 @@ Job* take_slot() {
         join_job(j);   // finished: returns at once
         int expected = kJobFinished;
         if (j.state.compare_exchange_strong(expected, kJobStarting)) {
-            j.joined.store(true, std::memory_order_release);
+            j.join_state.store(2, std::memory_order_release);
             return &j;
         }
     }
@@ -409,6 +417,7 @@ struct LaneText {
         // so no fence is needed (and ThreadSanitizer, which has none, can check it).
         const uint32_t q = seq.load(std::memory_order_relaxed);
         seq.store(q + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
         for (size_t i = 0; i < kWords; ++i) {
             uint64_t v;
             std::memcpy(&v, buf + 8 * i, 8);
@@ -425,6 +434,7 @@ struct LaneText {
                 const uint64_t v = w[i].load(std::memory_order_acquire);
                 std::memcpy(buf + 8 * i, &v, 8);
             }
+            std::atomic_thread_fence(std::memory_order_acquire);
             if (seq.load(std::memory_order_acquire) == a) {
                 out.assign(buf, strnlen(buf, sizeof buf));
                 return true;
@@ -641,10 +651,11 @@ Json run_one_child(int task_index, const std::string& goal, const std::string& c
                            summary, child.api_call_count, dur, child.model,
                            interrupted ? "interrupted" : killed ? "killed" : "completed",
                            prompt_tokens.load(), completion_tokens.load(),
-                           summary.empty() && !interrupted ? "Subagent did not produce a response." : "");
+                           summary.empty() && !interrupted && !killed ? "Subagent did not produce a response." : "");
     } catch (const std::exception& ex) {
         const double dur = std::chrono::duration<double>(clock::now() - t0).count();
         const bool interrupted = interrupt::current() && interrupt::is_interrupted();
+        lane.verdict = interrupted ? kLaneKill : kLaneFail;
         dd::core::logbook::emit(dd::core::logbook::Level::Error, "delegate", "child.end",
                                 {{"task", dd::core::logbook::N(static_cast<double>(task_index))},
                                  {"depth", dd::core::logbook::N(static_cast<double>(child_depth))},
@@ -656,6 +667,14 @@ Json run_one_child(int task_index, const std::string& goal, const std::string& c
                            dur, child.model, interrupted ? "interrupted" : "error",
                            prompt_tokens.load(), completion_tokens.load(),
                            interrupted ? "interrupted by the operator" : ex.what());
+    } catch (...) {
+        const double dur = std::chrono::duration<double>(clock::now() - t0).count();
+        const bool interrupted = interrupt::current() && interrupt::is_interrupted();
+        lane.verdict = interrupted ? kLaneKill : kLaneFail;
+        return child_entry(task_index, interrupted ? "interrupted" : "error", "", child.api_call_count,
+                           dur, child.model, interrupted ? "interrupted" : "error",
+                           prompt_tokens.load(), completion_tokens.load(),
+                           interrupted ? "interrupted by the operator" : "unknown exception in subagent");
     }
 }
 
@@ -842,8 +861,11 @@ std::function<std::string(const Json&)> make_delegate_tool(const DelegateToolDep
                               "). Subagents cannot spawn further subagents.");
 
         int max_iterations = kDelegateMaxIterations;
-        if (const Json* mi = json_get(args, "max_iterations"); mi && mi->type == Json::Num && mi->num > 0)
-            max_iterations = static_cast<int>(mi->num);
+        if (const Json* mi = json_get(args, "max_iterations"); mi && mi->type == Json::Num &&
+            std::isfinite(mi->num) && mi->num > 0) {
+            const double clamped = std::clamp(mi->num, 1.0, static_cast<double>(kDelegateMaxIterations * 4));
+            max_iterations = static_cast<int>(clamped);
+        }
 
         // Which toolsets the children keep: requested ∩ what a child has, with
         // "delegation" stripped (delegate_tool.py::_strip_blocked_tools); the
@@ -1004,7 +1026,7 @@ std::function<std::string(const Json&)> make_delegate_tool(const DelegateToolDep
             j->done.store(0, std::memory_order_relaxed);
             j->stop.store(false, std::memory_order_relaxed);
             j->killed.store(false, std::memory_order_relaxed);
-            j->joined.store(false, std::memory_order_release);
+            j->join_state.store(0, std::memory_order_release);
             j->started_ms.store(now_ms(), std::memory_order_relaxed);
             j->ended_ms.store(0, std::memory_order_relaxed);
             for (int i = 0; i < kDelegateMaxChildren; ++i) {

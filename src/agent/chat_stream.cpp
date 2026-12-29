@@ -2,6 +2,7 @@
 #include "dd/agent/chat_stream.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace dd {
 namespace agent {
@@ -11,24 +12,46 @@ using core::Json;
 void ChatStream::feed(const char* p, size_t n) {
     if (overflow_) return;
     if (head_.size() < 2048) head_.append(p, std::min(n, 2048 - head_.size()));
-    buf_.append(p, n);
-    size_t start = 0, nl;
-    while ((nl = buf_.find('\n', start)) != std::string::npos) {
-        std::string l = buf_.substr(start, nl - start);
+    size_t pos = 0;
+    while (pos < n && !overflow_) {
+        const void* found = std::memchr(p + pos, '\n', n - pos);
+        if (!found) {
+            const size_t rem = n - pos;
+            if (rem > max_line || buf_.size() > max_line - rem) {
+                overflow_ = true;
+                error_ = "stream line over " + std::to_string(max_line) + " bytes";
+                buf_.clear();
+                return;
+            }
+            buf_.append(p + pos, rem);
+            return;
+        }
+        const size_t len = static_cast<const char*>(found) - (p + pos);
+        if (len > max_line || buf_.size() > max_line - len) {
+            overflow_ = true;
+            error_ = "stream line over " + std::to_string(max_line) + " bytes";
+            buf_.clear();
+            return;
+        }
+        std::string l;
+        if (buf_.empty()) {
+            l.assign(p + pos, len);
+        } else {
+            l = std::move(buf_);
+            buf_.clear();
+            l.append(p + pos, len);
+        }
         if (!l.empty() && l.back() == '\r') l.pop_back();
         line(l);
-        start = nl + 1;
-    }
-    buf_.erase(0, start);
-    if (buf_.size() > max_line) {
-        overflow_ = true;
-        error_ = "stream line over " + std::to_string(max_line) + " bytes";
-        buf_.clear();
+        pos += len + 1;
     }
 }
 
 void ChatStream::finish() {
-    if (!buf_.empty()) line(buf_);
+    if (!buf_.empty()) {
+        if (buf_.back() == '\r') buf_.pop_back();
+        line(buf_);
+    }
     buf_.clear();
 }
 

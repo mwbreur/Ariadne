@@ -27,6 +27,8 @@
 #include "dd/tools/tool.hpp"
 
 #include <curl/curl.h>
+#include <cerrno>
+#include <climits>
 #include <filesystem>
 #include <cstdlib>
 namespace ddcore = ::dd::core;
@@ -124,15 +126,26 @@ int main(int argc, char** argv) {
     // "Unknown". Ariadne names itself on such an endpoint; a local llama-server gets nothing.
     llm.attribution = dd::agent::attribution_from_config(cfg, base_url);
     llm.stall_timeout_s = 120;   // the old client's wall clock; now a "no bytes" guard
-    if (const char* v = std::getenv("DD_WIRE_ATTEMPTS"); v && *v) llm.retry_attempts = std::max(1, std::atoi(v));
-    if (const char* v = std::getenv("DD_WIRE_BUDGET_MS"); v && *v) llm.retry_budget_ms = std::max(0, std::atoi(v));
-    if (const char* v = std::getenv("DD_WIRE_CAP_MS"); v && *v) llm.retry_after_cap_ms = std::max(0, std::atoi(v));
     if (cfg.has("agent.retry.attempts")) llm.retry_attempts = std::max(1, static_cast<int>(cfg.get_int("agent.retry.attempts")));
     if (cfg.has("agent.retry.budget_ms")) llm.retry_budget_ms = static_cast<double>(cfg.get_int("agent.retry.budget_ms"));
     if (cfg.has("agent.retry.retry_after_cap_ms"))
         llm.retry_after_cap_ms = static_cast<double>(cfg.get_int("agent.retry.retry_after_cap_ms"));
     if (cfg.has("agent.retry.retry_after_total_ms"))
         llm.retry_after_total_ms = static_cast<double>(cfg.get_int("agent.retry.retry_after_total_ms"));
+    // Env overrides take precedence over config.yaml.
+    auto parse_env_int = [](const char* key, int min_val, int& out) {
+        const char* v = std::getenv(key);
+        if (!v || !*v) return false;
+        char* end = nullptr;
+        errno = 0;
+        const long long parsed = std::strtoll(v, &end, 10);
+        if (errno != 0 || end == v || *end != '\0' || parsed < min_val || parsed > INT_MAX) return false;
+        out = static_cast<int>(parsed);
+        return true;
+    };
+    if (int iv = 0; parse_env_int("DD_WIRE_ATTEMPTS", 1, iv)) llm.retry_attempts = iv;
+    if (int iv = 0; parse_env_int("DD_WIRE_BUDGET_MS", 0, iv)) llm.retry_budget_ms = static_cast<double>(iv);
+    if (int iv = 0; parse_env_int("DD_WIRE_CAP_MS", 0, iv)) llm.retry_after_cap_ms = static_cast<double>(iv);
     llm.on_wait = [](long status, long retry_after_s, double ms, const std::string& why) {
         if (ms <= 0.0) return;
         std::fprintf(stderr, "ariadne-agent: %ld, the server asked for %lds, waiting %.0fs%s%s\n", status, retry_after_s,

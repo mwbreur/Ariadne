@@ -9,6 +9,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "dd/core/fslock.hpp"
 #include "dd/learn/codec.hpp"
 #include "dd/learn/fsutil.hpp"
 
@@ -35,6 +36,65 @@ void read_health(const fs::path& dir, Ledger::Health& h) {
 }
 
 }  // namespace
+
+std::unique_ptr<Ledger> Ledger::open_shared(const fs::path& dir, LedgerOptions opt, std::string* err) {
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) {
+        if (err) *err = "cannot create " + dir.string() + ": " + ec.message();
+        return nullptr;
+    }
+    std::unique_ptr<Ledger> l(new Ledger);
+    l->dir_ = dir;
+    l->opt_ = std::move(opt);
+    l->shared_ = true;
+    const core::FileLock lk(dir / "LOCK");
+    if (!lk.held()) {
+        if (err) *err = "cannot lock shared ledger " + (dir / "LOCK").string() + ": " + std::strerror(errno);
+        return nullptr;
+    }
+    SnapshotLoad snap = load_snapshot(dir);
+    if (snap.newer) {
+        if (err) *err = "snapshot from a newer version in " + dir.string();
+        return nullptr;
+    }
+    l->snapshots_corrupt_ = snap.corrupt;
+    uint64_t floor = 0;
+    if (snap.snap) {
+        floor = snap.snap->last_seq;
+        l->covered_ = snap.snap->covered_segment;
+        l->live_ = std::move(snap.snap->stats);
+    }
+    l->journal_ = Journal::open(dir, l->opt_.journal, floor, l->covered_, err);
+    if (!l->journal_) return nullptr;
+    const ReplayInfo info = Journal::replay(dir, floor, ~uint64_t{0}, [&](uint64_t, const Record& r) { l->live_.apply(r); });
+    l->recovered_ = info.records, l->replay_newer_ = info.newer, l->replay_undecodable_ = info.undecodable;
+    l->last_seq_ = std::max(floor, info.last_seq);
+    l->journal_->sync_active_locked(l->last_seq_);
+    l->publish();
+    return l;
+}
+
+void Ledger::catch_up_locked() {
+    // If another instance compacted past our covered segment, adopt the newer snapshot as the base.
+    SnapshotLoad snap = load_snapshot(dir_);
+    if (!snap.newer && snap.snap && snap.snap->covered_segment > covered_) {
+        covered_ = snap.snap->covered_segment;
+        last_seq_ = snap.snap->last_seq;
+        live_ = std::move(snap.snap->stats);
+    }
+    // Fold any records peer instances appended since our last observed seq.
+    uint64_t max_seen = last_seq_;
+    uint64_t peer_recs = 0;
+    const ReplayInfo info = Journal::replay(dir_, last_seq_, ~uint64_t{0}, [&](uint64_t seq, const Record& r) {
+        live_.apply(r);
+        max_seen = std::max(max_seen, seq);
+        ++peer_recs;
+    });
+    last_seq_ = std::max({last_seq_, max_seen, info.last_seq});
+    if (peer_recs > 0) unpublished_ += static_cast<size_t>(peer_recs);
+    journal_->sync_active_locked(last_seq_);
+}
 
 std::unique_ptr<Ledger> Ledger::open(const fs::path& dir, LedgerOptions opt, std::string* err) {
     std::error_code ec;
@@ -188,6 +248,13 @@ Ledger::~Ledger() {
 }
 
 void Ledger::sync() {
+    if (shared_) {
+        const core::FileLock lk(dir_ / "LOCK");
+        if (!lk.held()) return;
+        journal_->sync();
+        note_health();
+        return;
+    }
     journal_->sync();
     note_health();
 }
@@ -207,6 +274,23 @@ bool Ledger::record(const Record& r) {
     encode(r, payload);
     Record canon;
     if (decode(kCodecVersion, payload, canon) != Decode::Ok) return false;
+    if (shared_) {
+        const core::FileLock lk(dir_ / "LOCK");
+        if (!lk.held()) return false;
+        catch_up_locked();
+        const uint64_t seq = journal_->append(payload);
+        if (seq == 0) {
+            note_health();
+            return false;
+        }
+        // Flush before releasing LOCK so peer instances immediately observe durable bytes.
+        journal_->sync();
+        last_seq_ = std::max(last_seq_, seq);
+        live_.apply(canon);
+        if (++unpublished_ >= opt_.publish_every) publish();
+        if (journal_->counters().rotations.load(std::memory_order_relaxed) != rotations_seen_) maybe_compact();
+        return true;
+    }
     if (journal_->append(payload) == 0) {
         note_health();
         return false;
@@ -223,6 +307,26 @@ void Ledger::publish() {
 }
 
 void Ledger::tick() {
+    if (shared_) {
+        const core::FileLock lk(dir_ / "LOCK");
+        if (!lk.held()) return;
+        catch_up_locked();
+        journal_->maybe_sync();
+        note_health();
+        if (unpublished_ > 0) publish();
+        const uint64_t active = journal_->active_segment();
+        size_t due = 0;
+        for (const uint64_t idx : Journal::segments(dir_))
+            if (idx < active && idx > covered_) ++due;
+        if (due >= opt_.compact_after && active > 1) {
+            journal_->sync();
+            const Compactor::Result r = Compactor(dir_, opt_.compact_hook).compact(active - 1);
+            compaction_sync_errors_ += r.sync_errors;
+            if (r.ok) covered_ = r.covered_segment, ++compactions_;
+            else ++compaction_failures_;
+        }
+        return;
+    }
     journal_->maybe_sync();
     note_health();
     if (unpublished_ > 0) publish();
@@ -239,6 +343,19 @@ void Ledger::maybe_compact() {
 }
 
 void Ledger::compact_now() {
+    if (shared_) {
+        const core::FileLock lk(dir_ / "LOCK");
+        if (!lk.held()) return;
+        catch_up_locked();
+        const uint64_t active = journal_->active_segment();
+        if (active <= 1) return;
+        journal_->sync();
+        const Compactor::Result r = Compactor(dir_, opt_.compact_hook).compact(active - 1);
+        compaction_sync_errors_ += r.sync_errors;
+        if (r.ok) covered_ = r.covered_segment, ++compactions_;
+        else ++compaction_failures_;
+        return;
+    }
     const uint64_t active = journal_->active_segment();
     if (active <= 1) return;
     journal_->sync();
@@ -260,64 +377,38 @@ Ledger::Health Ledger::health() const {
 }
 
 bool Ledger::merge_into_main(const fs::path& main_dir, std::string* err) {
-    // Try to acquire flock on main ledger
+    // Open main through Ledger::open (which acquires main_dir/LOCK with flock) and REPLAY local
+    // records into main instead of overwriting segment files. Uses Journal::segments/segment_path
+    // so padded filenames (seg-00000001.jnl) actually match and no local learning data is lost.
     std::error_code ec;
     fs::create_directories(main_dir, ec);
-    const fs::path lock_path = main_dir / "LOCK";
-    const int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        if (err) *err = std::string("cannot open main ledger lock: ") + std::strerror(errno);
+    if (ec) {
+        if (err) *err = "cannot create main ledger dir: " + ec.message();
         return false;
     }
-    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        const int why = errno;
-        ::close(fd);
-        if (err) *err = why == EWOULDBLOCK ? "main ledger busy (another instance merging)" : "cannot lock main ledger: " + std::string(std::strerror(why));
-        return false;
-    }
-    // We have the lock. Replay local journal into main.
-    // First, load main's current state
-    Stats main_stats;
-    Health main_health;
-    std::string load_err;
-    if (!load_readonly(main_dir, main_stats, &main_health, &load_err)) {
-        // Main doesn't exist or is corrupt — copy local ledger to main
-        ::close(fd);
-        for (const auto& e : fs::directory_iterator(dir_, ec)) {
-            if (e.path().extension() == ".jnl" || e.path().extension() == ".tmp") {
-                fs::copy_file(e.path(), main_dir / e.path().filename(), fs::copy_options::overwrite_existing, ec);
-            }
-        }
-        fs::remove(dir_ / "PENDING_MERGE", ec);
-        return true;
-    }
-    // Main exists. Replay local journal segments into main.
-    uint64_t local_active = journal_->active_segment();
+    auto main_ledger = Ledger::open(main_dir, opt_, err);
+    if (!main_ledger) return false;
+
     bool success = true;
-    for (uint64_t idx = 1; idx < local_active; ++idx) {
-        const fs::path seg_path = dir_ / ("seg-" + std::to_string(idx) + ".jnl");
-        if (!fs::exists(seg_path, ec)) continue;
-        // Copy segment to main
-        fs::copy_file(seg_path, main_dir / seg_path.filename(), fs::copy_options::overwrite_existing, ec);
-        if (ec) {
-            if (err) *err = "cannot copy segment " + std::to_string(idx) + ": " + ec.message();
-            success = false;
-            break;
-        }
+    const ReplayInfo info = Journal::replay(dir_, 0, ~uint64_t{0}, [&](uint64_t, const Record& r) {
+        if (!success) return;
+        main_ledger->record(r);
+    });
+    if (info.newer > 0) {
+        if (err) *err = "local journal contains records from a newer format version";
+        success = false;
     }
-    // Copy active segment too
-    const fs::path active_path = dir_ / ("seg-" + std::to_string(local_active) + ".jnl");
-    if (fs::exists(active_path, ec)) {
-        fs::copy_file(active_path, main_dir / active_path.filename(), fs::copy_options::overwrite_existing, ec);
-        if (ec) {
-            if (err) *err = "cannot copy active segment: " + ec.message();
-            success = false;
-        }
+    if (success && info.undecodable > 0) {
+        if (err) *err = "local journal contains undecodable records";
+        success = false;
     }
-    ::close(fd);
     if (success) {
-        // Remove PENDING_MERGE marker
-        fs::remove(dir_ / "PENDING_MERGE", ec);
+        std::error_code rec;
+        fs::remove(dir_ / "PENDING_MERGE", rec);
+        if (rec) {
+            if (err) *err = "merged, but failed to remove PENDING_MERGE: " + rec.message();
+            return false;
+        }
     }
     return success;
 }

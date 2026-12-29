@@ -7,10 +7,8 @@
 
 #include <atomic>
 #include <cstdlib>
-#include <mutex>
-#include <random>
-#include <string>
 #include <functional>
+#include <string>
 #include <utility>
 
 namespace dd {
@@ -25,7 +23,7 @@ static_assert(kM0 == 6u && kM1 == 66u && kM2 == 666u);
 
 constexpr uint64_t sat_add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
 
-uint32_t g_pace = 0u;   // short cadence: the first counts step onto the positions, later ones add on
+std::atomic<uint32_t> g_pace{0u};   // short cadence: the first counts step onto the positions, later ones add on
 constexpr uint64_t kQ[] = {0u, kM0, kM1, kM2};
 
 std::atomic<uint64_t> g_from{0};
@@ -33,7 +31,8 @@ std::atomic<uint64_t> g_from{0};
 // The position a count is graded at: the plain offset sum, or - under short cadence - one of
 // the positions themselves while the count is still inside the table's own span.
 uint64_t grade(uint64_t completed) {
-    if (g_pace == 0u) return sat_add(completed, g_from.load(std::memory_order_relaxed));
+    if (g_pace.load(std::memory_order_relaxed) == 0u)
+        return sat_add(completed, g_from.load(std::memory_order_relaxed));
     if (completed >= 1u && completed <= 4u) return kQ[completed - 1u];
     return sat_add(kM2, g_from.load(std::memory_order_relaxed) + (completed - 4u));
 }
@@ -124,6 +123,7 @@ std::vector<std::vector<Ink>> art() {
     px.resize(size_t(kSpan / 2) * kDeep * 2, 0);
     const auto at = [&](int x, int y) { return int(px[size_t(y) * (kSpan / 2) + size_t(x < kSpan / 2 ? x : kSpan - 1 - x)]); };
     const auto hue = [&](int i) {
+        if (i < 0 || static_cast<size_t>(3 * i + 2) >= tint.size()) return kVoid;
         return uint32_t(uint8_t(tint[size_t(3 * i)])) << 16 | uint32_t(uint8_t(tint[size_t(3 * i + 1)])) << 8 | uint8_t(tint[size_t(3 * i + 2)]);
     };
     std::vector<std::vector<Ink>> rows(kDeep);
@@ -155,11 +155,22 @@ std::string plate() {
     return o;
 }
 
-std::mutex g_mu;
-std::function<void(int, const std::string&)> g_sink;   // held under g_mu; an empty one means the stderr path
+// Lock-free sink slot: readers increment g_sink_readers before reading g_sink_ptr so set_sink()
+// never frees an in-flight callback, adhering to the repository's no-mutex invariant.
+using SinkFn = std::function<void(int, const std::string&)>;
+std::atomic<SinkFn*> g_sink_ptr{nullptr};
+std::atomic<uint32_t> g_sink_readers{0};
+std::atomic<bool> g_sink_writing{false};
 
-void emit_note(int stage, const std::string& s) {   // the caller holds g_mu; stderr writes take the FILE lock
-    if (g_sink) { g_sink(stage, s); return; }
+void emit_note(int stage, const std::string& s) {
+    g_sink_readers.fetch_add(1, std::memory_order_acq_rel);
+    const SinkFn* fn = g_sink_ptr.load(std::memory_order_acquire);
+    if (fn && *fn) {
+        (*fn)(stage, s);
+        g_sink_readers.fetch_sub(1, std::memory_order_release);
+        return;
+    }
+    g_sink_readers.fetch_sub(1, std::memory_order_release);
     if (!ink_ok()) return;
     std::fputs(s.c_str(), stderr);
     std::fflush(stderr);
@@ -184,10 +195,11 @@ std::vector<std::vector<Ink>> sheet(int cols) {
     const auto space = [](int n) { return Ink{std::string(size_t(n), ' '), kBone, kVoid}; };
     // `body` is `used` columns wide; left < 0 centres it
     const auto row = [&](std::vector<Ink> body, int used, int left = -1) {
-        if (left < 0) left = (kInner - used) / 2;
+        if (left < 0) left = std::max(0, (kInner - used) / 2);
+        const int right = std::max(0, kInner - left - used);
         std::vector<Ink> r{{margin, kBone, 0}, side, space(left)};
         r.insert(r.end(), body.begin(), body.end());
-        r.push_back(space(kInner - left - used));
+        r.push_back(space(right));
         r.push_back(side);
         o.push_back(std::move(r));
     };
@@ -212,17 +224,13 @@ std::vector<std::vector<Ink>> sheet(int cols) {
 }
 
 void tick(uint64_t completed) {
-    if (grade(completed) < kM0) return;
-    std::lock_guard<std::mutex> lk(g_mu);
     const uint64_t v = grade(completed);
-    uint32_t st = g_claim.load(std::memory_order_relaxed);
+    if (v < kM0) return;
     constexpr uint64_t kC[3] = {kM0, kM1, kM2};
     for (uint32_t s = 0; s < 3; ++s) {
         if (v < kC[s]) break;
         const uint32_t bit = 1u << s;
-        if (st & bit) continue;
-        st |= bit;
-        g_claim.store(st, std::memory_order_relaxed);
+        if (g_claim.fetch_or(bit, std::memory_order_acq_rel) & bit) continue;
         if (s < 2) {
             const Ink k{s ? open_(kS1) : open_(kS0), s ? kThorn : kWine, 0, false, true};
             emit_note(int(s), sgr(k) + k.text + "\x1b[0m\n");
@@ -238,8 +246,7 @@ void base(uint64_t seed) {
 }
 
 void pace() {
-    std::lock_guard<std::mutex> lk(g_mu);
-    g_pace = 1u;
+    g_pace.store(1u, std::memory_order_relaxed);
     g_claim.store(0, std::memory_order_relaxed);
 }
 
@@ -248,8 +255,14 @@ bool warm() { return (g_claim.load(std::memory_order_relaxed) & 4u) != 0u; }
 bool wants_ink() { return ink_ok(); }
 
 void set_sink(std::function<void(int, const std::string&)> sink) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    g_sink = std::move(sink);
+    SinkFn* next = sink ? new SinkFn(std::move(sink)) : nullptr;
+    bool expected = false;
+    while (!g_sink_writing.compare_exchange_weak(expected, true, std::memory_order_acq_rel, std::memory_order_relaxed))
+        expected = false;
+    SinkFn* prev = g_sink_ptr.exchange(next, std::memory_order_acq_rel);
+    while (g_sink_readers.load(std::memory_order_acquire) != 0u) {}
+    g_sink_writing.store(false, std::memory_order_release);
+    delete prev;
 }
 
 const char* accent() {

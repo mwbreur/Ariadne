@@ -67,8 +67,13 @@ std::size_t header_sink(char* buffer, std::size_t size, std::size_t nitems, void
     const std::size_t n = size * nitems;
     const std::string line(buffer, n);
     const size_t colon = line.find(':');
-    if (colon != std::string::npos && lower(line.substr(0, colon)) == "mcp-session-id")
-        *static_cast<std::string*>(ud) = trim(line.substr(colon + 1));
+    if (colon != std::string::npos && lower(line.substr(0, colon)) == "mcp-session-id") {
+        const std::string val = trim(line.substr(colon + 1));
+        bool clean = true;
+        for (unsigned char ch : val)
+            if (ch <= 0x1F || ch == 0x7F) { clean = false; break; }
+        if (clean) *static_cast<std::string*>(ud) = val;
+    }
     return n;
 }
 
@@ -247,7 +252,9 @@ MCPClient::Outcome MCPClient::exchange(const std::string& method, const Json& pa
     if (initialized_.load(std::memory_order_acquire)) hdr.push_back(std::string("MCP-Protocol-Version: ") + kProtocolVersion);
     for (const auto& [name, value] : headers) {
         const std::string v = expand_env(value);
-        if (name.empty() || name.find_first_of(":\r\n ") != std::string::npos || v.find_first_of("\r\n") != std::string::npos)
+        bool bad_val = false;
+        for (unsigned char ch : v) if (ch <= 0x1F || ch == 0x7F) { bad_val = true; break; }
+        if (name.empty() || name.find_first_of(":\r\n \0", 0, 5) != std::string::npos || bad_val)
             throw std::runtime_error("mcp: bad header '" + name + "'");
         // an unset env expands to nothing: libcurl reads `Name:` with an empty
         // value as "remove this header" and never sends it, so drop it here and
@@ -271,6 +278,8 @@ MCPClient::Outcome MCPClient::exchange(const std::string& method, const Json& pa
         if (raw.status >= 300) throw std::runtime_error("mcp: HTTP " + std::to_string(raw.status) + ": " + snippet(raw.body));
         return out;
     }
+    if (raw.status >= 400 && !core::json_get(*sel, "error"))
+        throw std::runtime_error("mcp: HTTP " + std::to_string(raw.status) + ": " + snippet(raw.body));
     out.got = true;
     if (const Json* e = core::json_get(*sel, "error"); e && e->type == Json::Obj) {
         out.failed = true;

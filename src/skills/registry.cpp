@@ -55,13 +55,21 @@ std::string Registry::view(const std::string& name, const std::string& file) con
     const Skill* s = find(name);
     if (!s) return {};
     if (file.empty()) return read_file(s->skill_md);
-    std::filesystem::path target = s->skill_dir / file;
-    // Guard: target must stay inside skill_dir.
-    std::error_code ec;
-    auto dir = std::filesystem::canonical(s->skill_dir, ec);
-    auto tgt = std::filesystem::canonical(target, ec);
-    if (ec) return {};
-    if (tgt.string().rfind(dir.string(), 0) != 0) return {};
+    if (file.find('\0') != std::string::npos) return {};
+    const std::filesystem::path rel(file);
+    if (rel.is_absolute()) return {};
+    std::filesystem::path target = s->skill_dir / rel;
+    // Guard: target must stay strictly inside skill_dir (separator boundary + separate error checks).
+    std::error_code ec1, ec2, ec3;
+    const auto dir = std::filesystem::canonical(s->skill_dir, ec1);
+    if (ec1 || dir.empty()) return {};
+    const auto tgt = std::filesystem::canonical(target, ec2);
+    if (ec2 || tgt.empty()) return {};
+    const std::string dstr = dir.string();
+    const std::string prefix = (dstr.back() == '/') ? dstr : (dstr + "/");
+    const std::string tstr = tgt.string();
+    if (tstr != dstr && tstr.rfind(prefix, 0) != 0) return {};
+    if (!std::filesystem::is_regular_file(tgt, ec3) || ec3) return {};
     return read_file(tgt);
 }
 

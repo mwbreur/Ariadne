@@ -58,6 +58,9 @@ public:
     uint64_t append(std::string_view payload);        // seq of the frame; 0 when the write failed (counted)
     void maybe_sync();                                // the interval rule, for an idle tick
     void sync();
+    // Shared-ledger helper (caller holds the ledger dir's LOCK flock): re-open the newest segment
+    // if another process rotated or compacted, refresh active_bytes_, and advance next_seq_ past floor_seq.
+    void sync_active_locked(uint64_t floor_seq);
     uint64_t last_seq() const { return next_seq_.load(std::memory_order_relaxed) - 1; }
     uint64_t active_segment() const { return active_; }
     size_t active_bytes() const { return active_bytes_; }

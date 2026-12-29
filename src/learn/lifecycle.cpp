@@ -219,7 +219,9 @@ std::vector<Lifecycle::Change> Lifecycle::step(const Stats& stats, int64_t now, 
                 std::error_code mec;
                 if (fs::exists(dst, mec)) dst += "-" + std::to_string(now);
                 fs::create_directories(dst.parent_path(), mec);
+                if (mec) continue;
                 fs::rename(src, dst, mec);
+                if (mec) continue;
             }
             record(StateRec{u, s.state, t.to, t.why, now});
             done.push_back(Change{s.name, s.category, s.state, t.to, t.why});

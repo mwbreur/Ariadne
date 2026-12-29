@@ -976,8 +976,10 @@ std::atomic<pid_t> g_groups[kGroups];   // process groups of commands that may s
 bool group_alive(pid_t g) { return ::killpg(g, 0) == 0 || errno == EPERM; }
 
 void prune_groups() {
-    for (auto& s : g_groups)
-        if (const pid_t g = s.load(); g > 0 && !group_alive(g)) s.compare_exchange_strong(const_cast<pid_t&>(g), 0);
+    for (auto& s : g_groups) {
+        pid_t g = s.load();
+        if (g > 0 && !group_alive(g)) s.compare_exchange_strong(g, 0);
+    }
 }
 
 void register_group(pid_t g) {
@@ -999,8 +1001,15 @@ void forget_group(pid_t g) {
 
 bool secret_env_name(const std::string& name) {
     const std::string u = upper(name);
-    return u == "DD_API_KEY" || u == "API_KEY" || ends_with(u, "_API_KEY") || u == "TOKEN" || ends_with(u, "_TOKEN") ||
-           u.find("SECRET") != std::string::npos || u.find("PASSWORD") != std::string::npos || u.find("PASSWD") != std::string::npos;
+    return u == "DD_API_KEY" || u == "API_KEY" || ends_with(u, "_API_KEY") ||
+           u == "TOKEN" || ends_with(u, "_TOKEN") ||
+           u == "AWS_ACCESS_KEY_ID" || u == "AWS_SECRET_ACCESS_KEY" || u == "AWS_SESSION_TOKEN" ||
+           u == "GITHUB_PAT" || u == "GIT_ASKPASS" || u == "SSH_AUTH_SOCK" ||
+           u == "DATABASE_URL" || u == "PGPASS" || u == "PGPASSWORD" ||
+           u == "KUBECONFIG" || u == "DOCKER_AUTH_CONFIG" || u == "GOOGLE_APPLICATION_CREDENTIALS" ||
+           ends_with(u, "_PRIVATE_KEY") || ends_with(u, "_PAT") ||
+           u.find("SECRET") != std::string::npos || u.find("PASSWORD") != std::string::npos ||
+           u.find("PASSWD") != std::string::npos || u.find("CREDENTIAL") != std::string::npos;
 }
 
 void trim_partial_utf8(std::string& s) {
@@ -1409,7 +1418,13 @@ std::string jobs_dir() {
     std::filesystem::path d = std::filesystem::temp_directory_path(ec);
     if (ec) d = "/tmp";
     d /= "ariadne-jobs-" + std::to_string(::getuid());
-    std::filesystem::create_directories(d, ec);
+    struct stat st {};
+    if (::lstat(d.c_str(), &st) == 0) {
+        if (!S_ISDIR(st.st_mode) || st.st_uid != ::getuid()) return {};
+    } else {
+        std::filesystem::create_directories(d, ec);
+        if (ec) return {};
+    }
     ::chmod(d.c_str(), 0700);   // other users on the box do not read a build's output
     return d.string();
 }
@@ -1419,14 +1434,16 @@ std::string jobs_dir() {
 std::string start_job(const std::string& cmd, const ShellPolicy& policy) {
     if (cmd.empty()) return jerr("cmd required");
     if (std::string why = shell_danger(cmd, policy); !why.empty()) return jerr("refused: " + why);
+    const std::string jdir = jobs_dir();
+    if (jdir.empty()) return jerr("refused: unsafe or unwritable job directory");
     const int idx = g_job_next.fetch_add(1, std::memory_order_relaxed);
     if (idx >= kJobs)
         return jerr("refused: this session already started " + std::to_string(kJobs) + " background jobs");
     Job& j = g_jobs[idx];
     const int id = idx + 1;
     j.cmd = cmd;
-    j.log = jobs_dir() + "/" + std::to_string(::getpid()) + "-" + std::to_string(id) + ".log";
-    const int out = ::open(j.log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    j.log = jdir + "/" + std::to_string(::getpid()) + "-" + std::to_string(id) + ".log";
+    const int out = ::open(j.log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (out < 0) return jerr("cannot open the job log " + j.log + ": " + std::strerror(errno));
     const std::string full = "{ " + cmd + "\n} </dev/null 2>&1";
     pid_t pid = 0;

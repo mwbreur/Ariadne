@@ -176,7 +176,15 @@ bool settle_exit(pid_t pid, long grace_ms, int& status) {
         // An error means there is no such child: somebody else already reaped it. Spending the
         // whole grace on a pid that is gone would make every death cost the grace, and a server
         // that is already gone is not a server worth waiting for.
-        if (seen < 0) return false;
+        if (seen < 0) {
+            if (errno == ECHILD) {
+                // Non-child PID (e.g. reap_leftover): poll liveness with kill(pid, 0) instead of
+                // skipping the grace period and sending SIGKILL immediately.
+                if (::kill(pid, 0) != 0 && errno == ESRCH) return true;
+            } else {
+                return false;
+            }
+        }
         core::park(idle, 0, kWaitStep);
     }
     return ::waitpid(pid, &status, WNOHANG) == pid;

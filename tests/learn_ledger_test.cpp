@@ -547,6 +547,30 @@ static void test_lock_and_health() {
     chk(f && f->health().sync_errors == 0, "health: counters start at zero");
 }
 
+static void test_shared_multi_instance() {
+    const fs::path d = base_dir() / "shared_multi";
+    std::string err1, err2;
+    auto a = Ledger::open_shared(d, opts_fast(), &err1);
+    auto b = Ledger::open_shared(d, opts_fast(), &err2);
+    chk(a != nullptr && b != nullptr, "shared: two instances open the same ledger concurrently: " + err1 + " " + err2);
+    if (!a || !b) return;
+    chk(a->is_shared() && b->is_shared(), "shared: both report shared mode");
+    for (int i = 0; i < 10; ++i) {
+        chk(a->record(make_record(static_cast<uint64_t>(100 + i))), "shared: instance A records");
+        chk(b->record(make_record(static_cast<uint64_t>(200 + i))), "shared: instance B records");
+    }
+    a->tick();
+    b->tick();
+    chk(a->live().records == 20 && b->live().records == 20,
+        "shared: both instances converge to all 20 records (a=" + std::to_string(a->live().records) +
+            " b=" + std::to_string(b->live().records) + ")");
+    chk(encode_stats(a->live()) == encode_stats(b->live()), "shared: live Stats match bit-for-bit across instances");
+    Stats ro;
+    Ledger::Health h;
+    chk(Ledger::load_readonly(d, ro, &h) && ro.records == 20 && h.write_errors == 0 && h.bad_segments == 0,
+        "shared: readonly reload sees all 20 clean records");
+}
+
 int main() {
     std::error_code ec;
     fs::create_directories(base_dir(), ec);
@@ -557,6 +581,7 @@ int main() {
     test_compaction_kills();
     test_rotation_and_threads();
     test_lock_and_health();
+    test_shared_multi_instance();
     test_million();
     fs::remove_all(base_dir(), ec);
     if (g_fail) {

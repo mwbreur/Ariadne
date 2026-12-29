@@ -29,6 +29,8 @@ constexpr int kJsonMaxDepth = 256;
 // past kJsonMaxDepth and on a number that overflows a double. Whatever follows the first value is ignored (SSE
 // lines and tool-call arguments arrive with trailing text); inside a container the grammar is strict.
 Json json_parse(const std::string& text);
+// Strict parse: same as json_parse(), but throws std::runtime_error if non-whitespace text trails the value.
+Json json_parse_strict(const std::string& text);
 // Serialize to compact JSON (UTF-8 passes through, ensure_ascii=false; an
 // ill-formed byte goes out as U+FFFD, so a strict server always parses it).
 std::string json_dump(const Json& v);

@@ -836,6 +836,24 @@ The architecture should evolve without requiring the entire system to be rebuilt
 
 ---
 
+## 15. Ariadne's desk — Native Computer Use Runtime
+
+While every lab out there is busy larping about Electron "desktop apps" and shipping Android companion apps (we've already had ours 3×-sandboxed since May anyway) just to steer 08/15 agents, we went the other way and gave **Ariadne** her **own native Linux desktop**.
+
+Not a browser wrapper. Not Playwright, Selenium, PyAutoGUI, or `xdotool`. Not a shell-script puppet hijacking the human's cursor.
+
+[**Ariadne's desk**](https://github.com/ITERFORM/ariadne-desktop) (`ariadne-desktop`) is a persistent, isolated graphical computer built **for the agent herself**:
+
+- **Rootless Podman runtime** housing Xvfb + i3 window manager + D-Bus + x11vnc + persistent application home and workspace, completely sealed off from the host's X11/Wayland sockets, SSH private keys, credentials, and home directory.
+- **Native C++20 `desktopd` daemon (container PID 1)** driven over a Unix-domain socket via raw native interfaces: **i3 IPC**, **XTEST**, **MIT-SHM** frame capture, and POSIX process supervision.
+- **Her own live video stream** — humans just open a read-only viewer window beside her and watch it happen.
+
+**The model decides. Native C++ executes. The runtime verifies.**
+
+*Merry Christmas — dear roleplayers. After our desktop rant, people will understand who is meant.*
+
+---
+
 ## Philosophy
 
 > **Do not worship the frontier. Instrument it.**

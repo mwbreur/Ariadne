@@ -202,6 +202,29 @@ void Journal::maybe_sync() {
     if (unsynced_ > 0 && std::chrono::steady_clock::now() - first_unsynced_ >= opt_.sync_interval) sync();
 }
 
+void Journal::sync_active_locked(uint64_t floor_seq) {
+    const auto segs = segments(dir_);
+    uint64_t want = segs.empty() ? std::max<uint64_t>(1, active_) : segs.back();
+    if (!segs.empty()) {
+        std::error_code sec;
+        const auto sz = fs::file_size(segment_path(dir_, want), sec);
+        if (!sec && sz >= opt_.segment_bytes) ++want;
+    }
+    if (fd_ < 0 || want != active_) {
+        if (fd_ >= 0) {
+            sync();
+            ::close(fd_);
+            fd_ = -1;
+        }
+        open_active(want);
+    } else {
+        struct stat st {};
+        if (::fstat(fd_, &st) == 0) active_bytes_ = static_cast<size_t>(st.st_size);
+    }
+    const uint64_t cur = next_seq_.load(std::memory_order_relaxed);
+    if (floor_seq + 1 > cur) next_seq_.store(floor_seq + 1, std::memory_order_relaxed);
+}
+
 void Journal::sync() {
     if (unsynced_ == 0 || fd_ < 0) return;
     // the data and the size; the name was synced when the segment was created. A failed sync is not retried (the kernel may

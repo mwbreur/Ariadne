@@ -11,6 +11,7 @@
 #include <fcntl.h>   // ::open, O_* (glibc pulls it in through other headers; musl does not)
 #include <unistd.h>
 #include <algorithm>
+#include <cerrno>
 #include <ctime>
 #include <fstream>
 #include <sstream>
@@ -119,15 +120,21 @@ bool Devices::save(const std::vector<Device>& all, std::string& error) const {
     // Two writers must not rename over each other's half-written temp.
     const fs::path tmp = file_.string() + ".tmp-" + std::to_string(::getpid()) + "-" +
                          crypto::hex(crypto::random_bytes(4));
-    {
-        std::ofstream f(tmp, std::ios::trunc);
-        if (!f) { error = "cannot write " + tmp.string(); return false; }
-        f << core::json_dump(doc) << "\n";
-        if (!f) { error = "cannot write " + tmp.string(); return false; }
+    const std::string payload = core::json_dump(doc) + "\n";
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) { error = "cannot write " + tmp.string(); return false; }
+    size_t off = 0;
+    bool ok = true;
+    while (off < payload.size()) {
+        const ssize_t n = ::write(fd, payload.data() + off, payload.size() - off);
+        if (n < 0) { if (errno == EINTR) continue; ok = false; break; }
+        off += static_cast<size_t>(n);
     }
-    ::chmod(tmp.c_str(), 0600);
+    if (ok) ok = ::fsync(fd) == 0;
+    if (::close(fd) != 0) ok = false;
+    if (!ok) { ::unlink(tmp.c_str()); error = "cannot write " + tmp.string(); return false; }
     fs::rename(tmp, file_, ec);
-    if (ec) { error = "cannot place " + file_.string() + ": " + ec.message(); return false; }
+    if (ec) { ::unlink(tmp.c_str()); error = "cannot place " + file_.string() + ": " + ec.message(); return false; }
     return true;
 }
 
@@ -192,19 +199,26 @@ bool Devices::set_pairing_token(const std::string& token, std::string& error) {
     }
     std::error_code ec;
     fs::create_directories(pairing_file().parent_path(), ec);
+    ::chmod(pairing_file().parent_path().c_str(), 0700);
     // Same rule as save(): a fixed temp name lets two writers rename over each other's
     // half-written file, and one rename then moves the other's bytes into place.
     const fs::path tmp = pairing_file().string() + ".tmp-" + std::to_string(::getpid()) + "-" +
                          crypto::hex(crypto::random_bytes(4));
-    {
-        std::ofstream f(tmp, std::ios::trunc);
-        if (!f) { error = "cannot write " + tmp.string(); return false; }
-        f << token << "\n";
-        if (!f) { error = "cannot write " + tmp.string(); return false; }
+    const std::string payload = token + "\n";
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) { error = "cannot write " + tmp.string(); return false; }
+    size_t off = 0;
+    bool ok = true;
+    while (off < payload.size()) {
+        const ssize_t n = ::write(fd, payload.data() + off, payload.size() - off);
+        if (n < 0) { if (errno == EINTR) continue; ok = false; break; }
+        off += static_cast<size_t>(n);
     }
-    ::chmod(tmp.c_str(), 0600);
+    if (ok) ok = ::fsync(fd) == 0;
+    if (::close(fd) != 0) ok = false;
+    if (!ok) { ::unlink(tmp.c_str()); error = "cannot write " + tmp.string(); return false; }
     fs::rename(tmp, pairing_file(), ec);
-    if (ec) { error = "cannot place " + pairing_file().string() + ": " + ec.message(); return false; }
+    if (ec) { ::unlink(tmp.c_str()); error = "cannot place " + pairing_file().string() + ": " + ec.message(); return false; }
     return true;
 }
 

@@ -252,11 +252,23 @@ void Server::serve(const std::atomic<int>& stop) {
             ::inet_ntop(AF_INET6, &reinterpret_cast<sockaddr_in6*>(&from)->sin6_addr, text, sizeof text);
         std::string peer = text;
         if (peer.rfind("::ffff:", 0) == 0) peer = peer.substr(7);   // a v4 client on a dual-stack socket
+        constexpr int kMaxConcurrentConns = 128;
+        if (rig_->live.load(std::memory_order_acquire) >= kMaxConcurrentConns) {
+            ::close(fd);
+            continue;
+        }
         rig_->live.fetch_add(1, std::memory_order_acq_rel);
-        std::thread([fd, peer = std::move(peer), rig = rig_] {
-            handle(fd, peer, rig);
-            rig->live.fetch_sub(1, std::memory_order_acq_rel);
-        }).detach();
+        try {
+            std::thread([fd, peer = std::move(peer), rig = rig_] {
+                try {
+                    handle(fd, peer, rig);
+                } catch (...) {}
+                rig->live.fetch_sub(1, std::memory_order_acq_rel);
+            }).detach();
+        } catch (...) {
+            rig_->live.fetch_sub(1, std::memory_order_acq_rel);
+            ::close(fd);
+        }
     }
     // A connection still streaming a turn ends when the turn does; the owner
     // interrupts the agent before it sets `stop`. That is the contract, but a handler

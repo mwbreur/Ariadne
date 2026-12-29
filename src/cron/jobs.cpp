@@ -1,9 +1,11 @@
 #include "dd/cron/jobs.hpp"
 #include "dd/cron/schedule.hpp"
+#include "dd/core/fslock.hpp"
 #include "dd/core/home.hpp"
 #include "dd/core/json.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <fcntl.h>
 #include <cctype>
 #include <chrono>
@@ -196,18 +198,25 @@ void save_jobs(const std::vector<Json>& jobs) {
     if (fd < 0) throw std::runtime_error("mkstemp failed");
     std::string tmp_path(buf.data());
     try {
-        {
-            std::ofstream out(tmp_path, std::ios::binary);
-            out << json_dump(root);
-            out.flush();
-            int ffd = ::open(tmp_path.c_str(), O_RDONLY);
-            if (ffd >= 0) { ::fsync(ffd); ::close(ffd); }
+        const std::string data = json_dump(root);
+        size_t off = 0;
+        while (off < data.size()) {
+            const ssize_t n = ::write(fd, data.data() + off, data.size() - off);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error("write failed");
+            }
+            off += static_cast<size_t>(n);
         }
+        if (::fsync(fd) != 0) throw std::runtime_error("fsync failed");
+        if (::close(fd) != 0) { fd = -1; throw std::runtime_error("close failed"); }
+        fd = -1;
         std::error_code ec;
         std::filesystem::rename(tmp_path, g_jobs_file, ec);
         if (ec) { ::unlink(tmp_path.c_str()); throw std::runtime_error("rename failed"); }
         secure_file(g_jobs_file);
     } catch (...) {
+        if (fd >= 0) ::close(fd);
         ::unlink(tmp_path.c_str());
         throw;
     }
@@ -317,6 +326,8 @@ core::Json create_job(const CreateJobParams& p) {
     obj_set(job, "deliver", json_str(deliver));
     obj_set(job, "origin", p.origin.has_value() ? *p.origin : Json::make_null());
 
+    ensure_dirs();
+    const core::FileLock lk(core::lock_path_for(g_jobs_file));
     std::vector<Json> jobs = load_jobs();
     jobs.push_back(job);
     save_jobs(jobs);
@@ -346,7 +357,7 @@ std::vector<Json> list_jobs(bool include_disabled) {
     return out;
 }
 
-std::optional<Json> update_job(const std::string& job_id, const Json& updates) {
+static std::optional<Json> update_job_locked(const std::string& job_id, const Json& updates) {
     std::vector<Json> jobs = load_jobs();
     for (size_t i = 0; i < jobs.size(); ++i) {
         const Json* id = json_get(jobs[i], "id");
@@ -408,6 +419,12 @@ std::optional<Json> update_job(const std::string& job_id, const Json& updates) {
     return std::nullopt;
 }
 
+std::optional<Json> update_job(const std::string& job_id, const Json& updates) {
+    ensure_dirs();
+    const core::FileLock lk(core::lock_path_for(g_jobs_file));
+    return update_job_locked(job_id, updates);
+}
+
 std::optional<Json> pause_job(const std::string& job_id,
                               const std::optional<std::string>& reason) {
     Json upd = json_obj();
@@ -419,32 +436,40 @@ std::optional<Json> pause_job(const std::string& job_id,
 }
 
 std::optional<Json> resume_job(const std::string& job_id) {
-    auto job = get_job(job_id);
-    if (!job) return std::nullopt;
-    const Json* sched = json_get(*job, "schedule");
-    auto nr = sched ? next_run(*sched, std::nullopt) : std::nullopt;
-    Json upd = json_obj();
-    obj_set(upd, "enabled", json_bool(true));
-    obj_set(upd, "state", json_str("scheduled"));
-    obj_set(upd, "paused_at", Json::make_null());
-    obj_set(upd, "paused_reason", Json::make_null());
-    obj_set(upd, "next_run_at", nr ? opt_str_to_json(nr) : Json::make_null());
-    return update_job(job_id, upd);
+    ensure_dirs();
+    const core::FileLock lk(core::lock_path_for(g_jobs_file));
+    std::vector<Json> jobs = load_jobs();
+    for (const auto& j : jobs) {
+        const Json* id = json_get(j, "id");
+        if (!(id && id->type == Json::Str && id->str == job_id)) continue;
+        const Json* sched = json_get(j, "schedule");
+        auto nr = sched ? next_run(*sched, std::nullopt) : std::nullopt;
+        Json upd = json_obj();
+        obj_set(upd, "enabled", json_bool(true));
+        obj_set(upd, "state", json_str("scheduled"));
+        obj_set(upd, "paused_at", Json::make_null());
+        obj_set(upd, "paused_reason", Json::make_null());
+        obj_set(upd, "next_run_at", nr ? opt_str_to_json(nr) : Json::make_null());
+        return update_job_locked(job_id, upd);
+    }
+    return std::nullopt;
 }
 
 std::optional<Json> trigger_job(const std::string& job_id) {
-    auto job = get_job(job_id);
-    if (!job) return std::nullopt;
+    ensure_dirs();
+    const core::FileLock lk(core::lock_path_for(g_jobs_file));
     Json upd = json_obj();
     obj_set(upd, "enabled", json_bool(true));
     obj_set(upd, "state", json_str("scheduled"));
     obj_set(upd, "paused_at", Json::make_null());
     obj_set(upd, "paused_reason", Json::make_null());
     obj_set(upd, "next_run_at", json_str(now_iso()));
-    return update_job(job_id, upd);
+    return update_job_locked(job_id, upd);
 }
 
 bool remove_job(const std::string& job_id) {
+    ensure_dirs();
+    const core::FileLock lk(core::lock_path_for(g_jobs_file));
     std::vector<Json> jobs = load_jobs();
     size_t orig = jobs.size();
     std::vector<Json> kept;
@@ -463,6 +488,8 @@ bool remove_job(const std::string& job_id) {
 void mark_job_run(const std::string& job_id, bool success,
                   const std::optional<std::string>& error,
                   const std::optional<std::string>& delivery_error) {
+    ensure_dirs();
+    const core::FileLock lk(core::lock_path_for(g_jobs_file));
     std::vector<Json> jobs = load_jobs();
     for (size_t i = 0; i < jobs.size(); ++i) {
         Json& job = jobs[i];
@@ -513,6 +540,8 @@ void mark_job_run(const std::string& job_id, bool success,
 }
 
 bool advance_next_run(const std::string& job_id) {
+    ensure_dirs();
+    const core::FileLock lk(core::lock_path_for(g_jobs_file));
     std::vector<Json> jobs = load_jobs();
     for (size_t i = 0; i < jobs.size(); ++i) {
         Json& job = jobs[i];
@@ -609,6 +638,11 @@ std::vector<Json> get_due_jobs() {
 }
 
 std::filesystem::path save_job_output(const std::string& job_id, const std::string& output) {
+    if (job_id.empty() || job_id == "." || job_id == ".." ||
+        job_id.find('/') != std::string::npos || job_id.find('\\') != std::string::npos ||
+        job_id.find("..") != std::string::npos || job_id.find('\0') != std::string::npos) {
+        throw std::runtime_error("invalid job_id");
+    }
     ensure_dirs();
     std::filesystem::path job_out = g_output_dir / job_id;
     std::error_code ec;
@@ -635,18 +669,24 @@ std::filesystem::path save_job_output(const std::string& job_id, const std::stri
     if (fd < 0) throw std::runtime_error("mkstemp failed");
     std::string tmp_path(buf.data());
     try {
-        {
-            std::ofstream out(tmp_path, std::ios::binary);
-            out << output;
-            out.flush();
-            int ffd = ::open(tmp_path.c_str(), O_RDONLY);
-            if (ffd >= 0) { ::fsync(ffd); ::close(ffd); }
+        size_t off = 0;
+        while (off < output.size()) {
+            const ssize_t n = ::write(fd, output.data() + off, output.size() - off);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error("write failed");
+            }
+            off += static_cast<size_t>(n);
         }
+        if (::fsync(fd) != 0) throw std::runtime_error("fsync failed");
+        if (::close(fd) != 0) { fd = -1; throw std::runtime_error("close failed"); }
+        fd = -1;
         std::error_code ec2;
         std::filesystem::rename(tmp_path, out_file, ec2);
         if (ec2) { ::unlink(tmp_path.c_str()); throw std::runtime_error("rename failed"); }
         secure_file(out_file);
     } catch (...) {
+        if (fd >= 0) ::close(fd);
         ::unlink(tmp_path.c_str());
         throw;
     }

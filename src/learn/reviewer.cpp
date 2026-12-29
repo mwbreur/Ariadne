@@ -78,7 +78,7 @@ std::string first_match(const std::vector<Rule>& rules, const std::string& text)
 }
 
 bool name_ok(const std::string& n) {
-    if (n.empty() || n.size() > 80) return false;
+    if (n.empty() || n.size() > 80 || n == "." || n == ".." || n.front() == '.') return false;
     for (char c : n)
         if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.')) return false;
     return true;
@@ -122,7 +122,8 @@ std::string Reviewer::find_private_path(const std::string& text) const {
 Verdict Reviewer::review(const Draft& d) const {
     auto no = [](std::string r) { return Verdict{false, std::move(r)}; };
     if (!name_ok(d.name)) return no("size: bad name");
-    if (d.category.empty() || d.category.find('/') != std::string::npos || d.category.find("..") != std::string::npos) return no("size: bad category");
+    if (d.category.empty() || d.category.front() == '.' || d.category.find('/') != std::string::npos ||
+        d.category.find("..") != std::string::npos) return no("size: bad category");
     if (d.gist.empty() || d.gist.size() > opt_.max_gist) return no("size: gist length");
     if (d.body.size() < opt_.min_body) return no("size: body too short");
     if (d.body.size() > opt_.max_body) return no("size: body too long");

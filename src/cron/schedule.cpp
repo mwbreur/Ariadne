@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <chrono>
 #include <cstdlib>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -149,6 +151,7 @@ long long parse_duration(const std::string& raw) {
     while (i < s.size() && std::isdigit((unsigned char)s[i])) ++i;
     if (i == 0) throw std::runtime_error("invalid duration");
     long long value = std::stoll(s.substr(0, i));
+    if (value <= 0) throw std::runtime_error("duration must be positive");
     size_t j = i;
     while (j < s.size() && s[j] == ' ') ++j;
     std::string unit = s.substr(j);
@@ -159,6 +162,8 @@ long long parse_duration(const std::string& raw) {
     for (const char* u : units) if (unit == u) { ok = true; break; }
     if (!ok) throw std::runtime_error("invalid duration");
     long long mult = (unit[0] == 'm') ? 1 : (unit[0] == 'h') ? 60 : 1440;
+    if (value > (std::numeric_limits<long long>::max() / mult))
+        throw std::runtime_error("duration overflow");
     return value * mult;
 }
 

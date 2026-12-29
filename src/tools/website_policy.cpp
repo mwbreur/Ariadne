@@ -48,66 +48,80 @@ static UrlBits uparse(const std::string& url) {
     size_t stop = rest.size();
     for (size_t i = 0; i < rest.size(); ++i) {
         char c = rest[i];
-        if (c == '/' || c == '?' || c == '#') { stop = i; break; }
+        if (c == '/' || c == '\\' || c == '?' || c == '#') { stop = i; break; }
     }
     return {rest.substr(0, stop), rest.substr(stop)};
 }
 
 static std::string hostname_of(const std::string& netloc) {
     std::string h = netloc;
-    auto at = h.find('@');
+    auto at = h.rfind('@');
     if (at != std::string::npos) h = h.substr(at + 1);
+    if (!h.empty() && h.front() == '[') {
+        auto endb = h.find(']');
+        if (endb != std::string::npos) h = h.substr(1, endb - 1);
+        return to_lower(h);
+    }
     auto c = h.find(':');
     h = (c == std::string::npos) ? h : h.substr(0, c);
     return to_lower(h);
 }
 
-// fnmatch.fnmatch for non-Windows (case-sensitive): * ? [sets].
-static bool glob_at(const std::string& p, size_t pi, const std::string& s, size_t si) {
-    if (pi == p.size()) return si == s.size();
-    char pc = p[pi];
-    if (pc == '*') {
-        for (size_t k = si;; ++k) {
-            if (glob_at(p, pi + 1, s, k)) return true;
-            if (k == s.size()) break;
+// Iterative fnmatch-style glob matcher (no exponential backtracking, safe on unclosed '[').
+static bool glob_match(const std::string& p, const std::string& s) {
+    size_t pi = 0, si = 0, star_pi = std::string::npos, star_si = 0;
+    while (si < s.size()) {
+        if (pi < p.size() && p[pi] == '*') {
+            star_pi = pi++;
+            star_si = si;
+            continue;
         }
-        return false;
-    }
-    if (pc == '?') {
-        if (si >= s.size()) return false;
-        return glob_at(p, pi + 1, s, si + 1);
-    }
-    if (pc == '[') {
-        size_t j = pi + 1;
-        bool neg = false;
-        if (j < p.size() && p[j] == '!') { neg = true; ++j; }
         bool matched = false;
-        if (j < p.size() && p[j] == ']') {
-            if (si < s.size() && s[si] == ']') matched = true;
-            ++j;
-        }
-        while (j < p.size() && p[j] != ']') {
-            if (j + 2 < p.size() && p[j + 1] == '-' && p[j + 2] != ']') {
-                char lo = p[j], hi = p[j + 2];
-                if (si < s.size() && s[si] >= lo && s[si] <= hi) matched = true;
-                j += 3;
+        size_t adv = 1;
+        if (pi < p.size()) {
+            if (p[pi] == '?') {
+                matched = true;
+            } else if (p[pi] == '[') {
+                size_t j = pi + 1;
+                bool neg = false;
+                if (j < p.size() && p[j] == '!') { neg = true; ++j; }
+                bool in_set = false;
+                if (j < p.size() && p[j] == ']') {
+                    if (s[si] == ']') in_set = true;
+                    ++j;
+                }
+                while (j < p.size() && p[j] != ']') {
+                    if (j + 2 < p.size() && p[j + 1] == '-' && p[j + 2] != ']') {
+                        if (s[si] >= p[j] && s[si] <= p[j + 2]) in_set = true;
+                        j += 3;
+                    } else {
+                        if (s[si] == p[j]) in_set = true;
+                        ++j;
+                    }
+                }
+                if (j < p.size() && p[j] == ']') {
+                    matched = neg ? !in_set : in_set;
+                    adv = (j - pi) + 1;
+                } else {
+                    // Unclosed '[': treat literally (never read past end of pattern).
+                    matched = (s[si] == '[');
+                }
             } else {
-                if (si < s.size() && s[si] == p[j]) matched = true;
-                ++j;
+                matched = (s[si] == p[pi]);
             }
         }
-        // (j points at the closing ']')
-        bool char_ok = neg ? !matched : matched;
-        if (!char_ok) return false;
-        if (si >= s.size()) return false;  // the [ consumed one char
-        return glob_at(p, j + 1, s, si + 1);
+        if (matched) {
+            pi += adv;
+            ++si;
+        } else if (star_pi != std::string::npos) {
+            pi = star_pi + 1;
+            si = ++star_si;
+        } else {
+            return false;
+        }
     }
-    // literal
-    if (si >= s.size() || s[si] != pc) return false;
-    return glob_at(p, pi + 1, s, si + 1);
-}
-static bool glob_match(const std::string& p, const std::string& s) {
-    return glob_at(p, 0, s, 0);
+    while (pi < p.size() && p[pi] == '*') ++pi;
+    return pi == p.size();
 }
 
 // ---- public helpers ----

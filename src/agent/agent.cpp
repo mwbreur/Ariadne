@@ -28,7 +28,7 @@ const std::vector<std::string> PARALLEL_SAFE = {
     "mazemaker_graph", "mazemaker_recall", "mazemaker_think",
     "read_file", "search_files", "session_search", "skill_view",
     "skills_list", "vision_analyze", "web_extract", "web_search"};
-const std::vector<std::string> PATH_SCOPED = {"read_file", "write_file", "patch"};
+const std::vector<std::string> PATH_SCOPED = {"read_file", "write_file", "edit_file"};
 constexpr int MAX_TOOL_WORKERS = 8;
 
 bool in_set(const std::vector<std::string>& s, const std::string& v) {
@@ -52,7 +52,7 @@ std::string norm_path(std::string p) {
     }
     std::filesystem::path pp(p);
     if (!pp.is_absolute()) pp = std::filesystem::current_path() / pp;
-    return pp.string();
+    return pp.lexically_normal().string();
 }
 
 // The model ran out of output budget mid-arguments: the call must NOT run
@@ -161,7 +161,7 @@ void Agent::execute_tool_calls(const core::Message& assistant, TapeWindow& windo
             results[i] = bad_args_json(args, repaired);
         else
             results[i] = registry ? registry->dispatch(calls[i].name, args)
-                                  : std::string("{\"error\":\"Unknown tool: ") + calls[i].name + "\"}";
+                                  : core::json_dump(core::json_obj({{"error", std::make_shared<core::Json>(core::json_str("Unknown tool: " + calls[i].name))}}));
     };
 
     if (should_parallelize(calls, registry)) {
@@ -246,7 +246,7 @@ std::string Agent::handle_max_iterations(TapeWindow& window, int api_call_count)
     req.content = "You've reached the maximum number of tool-calling iterations allowed. "
                   "Please provide a final response summarizing what you've found and accomplished so far, "
                   "without calling any more tools.";
-    window.push(req);   // the context path re-pushes req onto the tape payload below, so it stays
+    if (llm) window.push(req);   // only record on the tape when a summary call will actually run
 
     if (!llm) return "I reached the iteration limit and couldn't generate a summary.";
     try {
@@ -279,6 +279,9 @@ std::string Agent::handle_max_iterations(TapeWindow& window, int api_call_count)
                    ") and the model tried to call tools (" + names + ") instead of summarising: no summary was produced.";
         }
         return "I reached the iteration limit and couldn't generate a summary.";
+    } catch (const std::exception& e) {
+        return "I reached the maximum iterations (" + std::to_string(max_iterations) +
+               ") but couldn't summarize. Error: " + e.what();
     } catch (...) {
         return "I reached the maximum iterations (" + std::to_string(max_iterations) +
                ") but couldn't summarize. Error: transport failure";
@@ -352,9 +355,8 @@ std::string Agent::run_loop(const std::string& user_message, bool& interrupted) 
     bool held_once = false;  // the engine held a draft back once (the recall it was owed landed): never twice
 
     while (api_call_count < max_iterations && budget->remaining() > 0) {
-        if (interrupt_requested) { interrupted = true; break; }
+        if (interrupt_requested.load(std::memory_order_acquire)) { interrupted = true; break; }
 
-        api_call_count += 1;
         if (!budget->consume()) {
             if (!quiet_mode)
                 std::cerr << "\nIteration budget exhausted (" << budget->used.load() << "/"
@@ -368,6 +370,7 @@ std::string Agent::run_loop(const std::string& user_message, bool& interrupted) 
                                  {"depth", core::logbook::N(static_cast<double>(delegate_depth))}});
             break;
         }
+        api_call_count += 1;
 
         // The window keeps itself inside the size a refusal taught it, before the wall instead
         // of after. With an engine the tape is the authority and the window is not sized.
@@ -505,7 +508,8 @@ std::string Agent::run_loop(const std::string& user_message, bool& interrupted) 
         }
     }
 
-    if (final_response.empty() && !interrupted && api_call_count >= max_iterations)
+    if (final_response.empty() && !interrupted && !interrupt_requested.load(std::memory_order_acquire) &&
+        max_iterations > 0 && api_call_count >= max_iterations)
         final_response = handle_max_iterations(window, api_call_count);
     return final_response;
 }

@@ -160,8 +160,12 @@ size_t close_paren(const std::u32string& s, size_t i, size_t b) {   // s[i] == '
 
 // "&amp;" and its kin at i: the character and how much it eats, or {0, 0}.
 std::pair<char32_t, size_t> entity(const std::u32string& s, size_t i, size_t b) {
-    const size_t e = s.find(U';', i);
-    if (e == npos || e >= b || e - i > 10 || e == i + 1) return {0, 0};
+    const size_t lim = std::min(b, i + 11);
+    size_t e = npos;
+    for (size_t k = i + 1; k < lim; ++k) {
+        if (s[k] == U';') { e = k; break; }
+    }
+    if (e == npos || e == i + 1) return {0, 0};
     const std::u32string name = s.substr(i + 1, e - i - 1);
     static const std::pair<std::u32string_view, char32_t> kNamed[] = {
         {U"amp", U'&'}, {U"lt", U'<'}, {U"gt", U'>'}, {U"quot", U'"'}, {U"apos", U'\''}, {U"nbsp", U' '},
@@ -583,9 +587,9 @@ bool starts_block(const std::vector<std::string>& L, size_t i) {
     return fence_open(l, ch, len, t) || heading_of(l, t) || rule_of(l) || quote_of(l, t) || list_of(l, m) || table_at(L, i, al);
 }
 
-std::vector<Block> parse(const std::vector<std::string>& L);
+std::vector<Block> parse(const std::vector<std::string>& L, int depth = 0);
 
-Block parse_list(const std::vector<std::string>& L, size_t& i, const Marker& first) {
+Block parse_list(const std::vector<std::string>& L, size_t& i, const Marker& first, int depth) {
     Block b;
     b.k = Block::K::List;
     b.ordered = first.ordered;
@@ -621,7 +625,7 @@ Block parse_list(const std::vector<std::string>& L, size_t& i, const Marker& fir
         while (!content.empty() && blank(content.back())) content.pop_back();
         Item it;
         it.spaced = inner_blank;
-        it.blocks = parse(content);
+        it.blocks = parse(content, depth + 1);
         if (!it.blocks.empty() && it.blocks.front().k == Block::K::Para) {
             std::string& t = it.blocks.front().text;
             if (t.size() >= 3 && t[0] == '[' && t[2] == ']' && (t.size() == 3 || t[3] == ' ') &&
@@ -637,8 +641,13 @@ Block parse_list(const std::vector<std::string>& L, size_t& i, const Marker& fir
     return b;
 }
 
-std::vector<Block> parse(const std::vector<std::string>& L) {
+std::vector<Block> parse(const std::vector<std::string>& L, int depth) {
     std::vector<Block> out;
+    if (depth > 32) {
+        for (const auto& l : L)
+            if (!blank(l)) { Block b; b.k = Block::K::Para; b.text = trim(l); out.push_back(std::move(b)); }
+        return out;
+    }
     size_t i = 0;
     while (i < L.size()) {
         const std::string& l = L[i];
@@ -692,13 +701,13 @@ std::vector<Block> parse(const std::vector<std::string>& L) {
                     inner.erase(inner.begin());
                 }
             }
-            b.kids = parse(inner);
+            b.kids = parse(inner, depth + 1);
             out.push_back(std::move(b));
             continue;
         }
         Marker m;
         if (list_of(l, m)) {
-            out.push_back(parse_list(L, i, m));
+            out.push_back(parse_list(L, i, m, depth));
             continue;
         }
         std::vector<int> al;

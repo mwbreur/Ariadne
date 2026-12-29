@@ -229,6 +229,10 @@ struct Prompt {
 std::vector<Prompt> read_corpus(const std::string& path) {
     std::vector<Prompt> out;
     std::ifstream in(path);
+    if (!in) {
+        std::cerr << "ariadne-skills: cannot read corpus " << path << "\n";
+        return out;
+    }
     std::string line;
     while (std::getline(in, line)) {
         if (line.empty()) continue;
@@ -409,7 +413,10 @@ int cmd_import(const Args& a) {
     const fs::path from = a.from.empty() ? core::platform_default_daedalus_home() : fs::path(a.from);
     std::error_code ec;
     if (!fs::is_directory(from, ec)) { std::cerr << "ariadne-skills: no " << from << "\n"; return 1; }
-    if (fs::weakly_canonical(from, ec) == fs::weakly_canonical(home.root, ec)) { std::cerr << "ariadne-skills: " << from << " is this home already\n"; return 1; }
+    std::error_code ec1, ec2;
+    const auto cfrom = fs::weakly_canonical(from, ec1);
+    const auto chome = fs::weakly_canonical(home.root, ec2);
+    if (!ec1 && !ec2 && !cfrom.empty() && cfrom == chome) { std::cerr << "ariadne-skills: " << from << " is this home already\n"; return 1; }
     core::ensure_home(home, &why);
     const bool all = !a.skills && !a.skins && !a.cfg;
     std::set<fs::path> seen;
@@ -447,6 +454,7 @@ int cmd_learn(const Args& a) {
         const std::string path = learn::report_path(p);
         if (path.empty()) { std::cerr << "no report yet (the first curator pass writes " << (home.learn() / "report.md") << ")\n"; return 1; }
         std::ifstream f(path);
+        if (!f) { std::cerr << "cannot read report " << path << "\n"; return 1; }
         std::cout << f.rdbuf();
         return 0;
     } else { std::cerr << usage; return 1; }

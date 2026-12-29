@@ -71,8 +71,10 @@ static bool is_build_output(const std::filesystem::path& dir) {
 static bool is_python_home(const std::filesystem::path& p) {
     if (p.empty()) return false;
     std::error_code a, b;
-    return std::filesystem::weakly_canonical(p, a) ==
-           std::filesystem::weakly_canonical(platform_default_daedalus_home(), b);
+    const auto cp = std::filesystem::weakly_canonical(p, a);
+    const auto dp = std::filesystem::weakly_canonical(platform_default_daedalus_home(), b);
+    if (a || b || cp.empty() || dp.empty()) return false;
+    return cp == dp;
 }
 
 std::filesystem::path ariadne_home_from_env() {

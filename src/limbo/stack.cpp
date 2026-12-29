@@ -353,8 +353,8 @@ bool Stack::wait_ready(const std::string& name, const std::string& host, int por
         // Our own process has to be the one alive: another server on the port answers 200 too.
         const pid_t pid = pid_of(name);
         int status = 0;
-        ::waitpid(pid, &status, WNOHANG);
-        if (!pid_alive(pid)) { out_.bad(name + " died", "— ariadne limbo logs " + name); return false; }
+        if (pid > 0) ::waitpid(pid, &status, WNOHANG);
+        if (pid <= 0 || !pid_alive(pid)) { out_.bad(name + " died", "— ariadne limbo logs " + name); return false; }
         if (health_ok(host, port)) { out_.ok(name + " up on " + host + ":" + std::to_string(port)); return true; }
         nap(2.0);
     }

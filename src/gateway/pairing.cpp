@@ -332,6 +332,7 @@ std::optional<std::string> PairingStore::generate_code(const std::string& platfo
                                                        const std::string& user_id,
                                                        const std::string& user_name) {
     const core::FileLock lock(store_lock_path(pairing_dir()));   // the helpers below run under it
+    if (is_locked_out(platform)) return std::nullopt;
     cleanup_expired(platform);
     if (is_locked_out(platform)) return std::nullopt;
     if (is_rate_limited(platform, user_id)) return std::nullopt;
@@ -358,6 +359,7 @@ std::optional<std::string> PairingStore::generate_code(const std::string& platfo
 std::optional<Json> PairingStore::approve_code(const std::string& platform,
                                                const std::string& code) {
     const core::FileLock lock(store_lock_path(pairing_dir()));   // the helpers below run under it
+    if (is_locked_out(platform)) return std::nullopt;
     cleanup_expired(platform);
     std::string key = trim_upper(code);
 

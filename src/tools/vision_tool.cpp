@@ -10,12 +10,16 @@
 #include "dd/tools/registry.hpp"
 #include "dd/core/sha256.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <fcntl.h>
 #include <fstream>
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace dd {
 namespace tools {
@@ -149,17 +153,44 @@ std::function<std::string(const core::Json&)> make_vision_tool() {
     return [](const core::Json& args) -> std::string {
         const std::string path = str_arg(args, "path");
         if (path.empty()) return tool_error("view_image requires 'path'.");
+        if (path.find('\0') != std::string::npos) return tool_error("view_image: invalid path.");
 
-        std::ifstream in(path, std::ios::binary);
-        if (!in) return tool_error("view_image: cannot open '" + path + "'.");
-        const std::string raw((std::istreambuf_iterator<char>(in)),
-                              std::istreambuf_iterator<char>());
-        in.close();
-        if (raw.empty()) return tool_error("view_image: '" + path + "' is empty.");
-        if (static_cast<long long>(raw.size()) > kVisionMaxBytes)
-            return tool_error("view_image: '" + path + "' is " + std::to_string(raw.size()) +
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+        if (fd < 0) return tool_error("view_image: cannot open '" + path + "'.");
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            ::close(fd);
+            return tool_error("view_image: '" + path + "' is not a regular file.");
+        }
+        if (st.st_size == 0) {
+            ::close(fd);
+            return tool_error("view_image: '" + path + "' is empty.");
+        }
+        if (static_cast<long long>(st.st_size) > kVisionMaxBytes) {
+            ::close(fd);
+            return tool_error("view_image: '" + path + "' is " + std::to_string(st.st_size) +
                               " bytes; the wire caps one image at " + std::to_string(kVisionMaxBytes) +
                               " raw bytes.");
+        }
+        std::string raw;
+        raw.reserve(static_cast<size_t>(st.st_size));
+        char buf[65536];
+        for (;;) {
+            const ssize_t r = ::read(fd, buf, sizeof buf);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                ::close(fd);
+                return tool_error("view_image: cannot read '" + path + "'.");
+            }
+            if (r == 0) break;
+            if (static_cast<long long>(raw.size()) + static_cast<long long>(r) > kVisionMaxBytes) {
+                ::close(fd);
+                return tool_error("view_image: '" + path + "' exceeds " + std::to_string(kVisionMaxBytes) + " raw bytes.");
+            }
+            raw.append(buf, static_cast<size_t>(r));
+        }
+        ::close(fd);
+        if (raw.empty()) return tool_error("view_image: '" + path + "' is empty.");
 
         const std::string mime = sniff_mime(raw);
         if (mime.empty())
@@ -167,11 +198,15 @@ std::function<std::string(const core::Json&)> make_vision_tool() {
 
         const std::string digest = core::sha256_hex(raw);
         const std::string b64 = b64_encode(raw);
+        // Strip control chars / marker spoofing from display path.
+        std::string safe_path = path;
+        for (char& ch : safe_path)
+            if (static_cast<unsigned char>(ch) < 0x20 || ch == '\x7f') ch = '?';
+        for (size_t pos = 0; (pos = safe_path.find("[[IMAGE", pos)) != std::string::npos; pos += 2)
+            safe_path.replace(pos, 7, "[ [IMAGE");
 
-        // The text says the whole fact (a text-only model still reads it); the
-        // marker underneath carries the payload the loop lifts into `images`.
         // Plain text first, marker last; the loop lifts the marker into `images`.
-        return "Image at '" + path + "' (" + std::to_string(raw.size()) +
+        return "Image at '" + safe_path + "' (" + std::to_string(raw.size()) +
                " bytes, mime=" + mime + ", sha256=" + digest +
                ") is on the wire as an image; describe what it shows before answering.\n"
                "[[IMAGE " + digest + " " + mime + " " + b64 + "]]";

@@ -505,6 +505,7 @@ struct EngineWatch {
     void start(std::string url) {
         std::string& base = st->base;
         base = std::move(url);
+        while (!base.empty() && base.back() == '/') base.pop_back();
         if (base.size() >= 3 && base.compare(base.size() - 3, 3, "/v1") == 0) base.resize(base.size() - 3);
         while (!base.empty() && base.back() == '/') base.pop_back();
         std::thread([s = st] { run(*s); }).detach();
@@ -667,8 +668,29 @@ struct AgentTurns : dd::serve::TurnRunner {
     void interrupt() override { dd::tools::interrupt::signal(); }
 };
 
+bool is_ipv4_loopback(const std::string& host) {
+    if (host.rfind("127.", 0) != 0) return false;
+    int parts = 0;
+    size_t pos = 0;
+    while (pos < host.size() && parts < 4) {
+        size_t dot = host.find('.', pos);
+        const std::string seg = host.substr(pos, dot == std::string::npos ? std::string::npos : dot - pos);
+        if (seg.empty() || seg.size() > 3) return false;
+        int val = 0;
+        for (char c : seg) {
+            if (c < '0' || c > '9') return false;
+            val = val * 10 + (c - '0');
+        }
+        if (val > 255) return false;
+        ++parts;
+        if (dot == std::string::npos) return parts == 4;
+        pos = dot + 1;
+    }
+    return false;
+}
+
 bool loopback(const std::string& host) {
-    return host == "127.0.0.1" || host == "localhost" || host == "::1" || host.rfind("127.", 0) == 0;
+    return host == "127.0.0.1" || host == "localhost" || host == "::1" || is_ipv4_loopback(host);
 }
 
 }  // namespace
@@ -1525,6 +1547,13 @@ int main(int argc, char** argv) {
     }
     {
         ToolEntry e;
+        e.name = "skill_load";
+        e.schema = dd::know::Resolver::skill_load_schema();
+        e.handler = [&resolver](const Json& a) { return resolver.skill_load(a); };
+        add_tool(e);
+    }
+    {
+        ToolEntry e;
         e.name = "skills_list";
         e.schema = dd::know::Resolver::skills_list_schema();
         e.handler = [&resolver](const Json& a) { return resolver.skills_list(a); };
@@ -1645,20 +1674,7 @@ int main(int argc, char** argv) {
     if (learn_on) {
         dd::learn::ServiceOptions lo;
         lo.dir = home.learn();
-        // Local-first: if CWD is not the install dir, use a local ledger there (merge on exit)
-        // This avoids the single-writer flock contention when running multiple instances
-        const std::filesystem::path install_dir = ddcore::get_ariadne_home();
-        const std::filesystem::path cwd = std::filesystem::current_path();
-        if (cwd != install_dir) {
-            // CWD is a temp location — use local ledger there, merge into install's learn on exit
-            // Ensure the local dir exists before setting it
-            std::error_code ec;
-            std::filesystem::create_directories(cwd / "learn", ec);
-            if (!ec) {
-                lo.dir = cwd / "learn";
-                lo.main_dir = install_dir / "learn";
-            }
-        }
+        lo.shared = true;   // share one central learn ledger across ALL Ariadne instances on this home
         lo.skills_root = home.skills();
         lo.overlay = learn_overlay;
         lo.project_dir = std::filesystem::current_path().string();
@@ -1710,15 +1726,16 @@ int main(int argc, char** argv) {
     // a later send. 1 turns the retry off, which is what a wire that must fail on the first
     // try needs. The budget bounds the wall clock, not the count: a server that answers 429
     // with `Retry-After: 300` must not hold the turn for five minutes.
-    if (const char* v = std::getenv("DD_WIRE_ATTEMPTS"); v && *v) llm.retry_attempts = std::max(1, std::atoi(v));
-    if (const char* v = std::getenv("DD_WIRE_BUDGET_MS"); v && *v) llm.retry_budget_ms = std::max(0, std::atoi(v));
-    if (const char* v = std::getenv("DD_WIRE_CAP_MS"); v && *v) llm.retry_after_cap_ms = std::max(0, std::atoi(v));
     if (cfg.has("agent.retry.attempts")) llm.retry_attempts = std::max(1, static_cast<int>(cfg.get_int("agent.retry.attempts")));
     if (cfg.has("agent.retry.budget_ms")) llm.retry_budget_ms = static_cast<double>(cfg.get_int("agent.retry.budget_ms"));
     if (cfg.has("agent.retry.retry_after_cap_ms"))
         llm.retry_after_cap_ms = static_cast<double>(cfg.get_int("agent.retry.retry_after_cap_ms"));
     if (cfg.has("agent.retry.retry_after_total_ms"))
         llm.retry_after_total_ms = static_cast<double>(cfg.get_int("agent.retry.retry_after_total_ms"));
+    // Env overrides take precedence over config.yaml.
+    if (const char* v = std::getenv("DD_WIRE_ATTEMPTS"); v && *v) llm.retry_attempts = std::max(1, std::atoi(v));
+    if (const char* v = std::getenv("DD_WIRE_BUDGET_MS"); v && *v) llm.retry_budget_ms = std::max(0, std::atoi(v));
+    if (const char* v = std::getenv("DD_WIRE_CAP_MS"); v && *v) llm.retry_after_cap_ms = std::max(0, std::atoi(v));
     // A rate limit the server puts a number on can hold the turn for minutes. Two minutes of a
     // still screen is indistinguishable from a dead program, so the pause says itself, says WHY --
     // the server's own sentence, which is the difference between "rate limited", "out of credits"
@@ -2677,11 +2694,11 @@ int main(int argc, char** argv) {
                                     sid = r.id;
                                     break;
                                 }
-                        scene.clear();
                         if (!engine.resume(sid, &why)) {
                             scene.error("resume " + sid + ": " + why);
                             return;
                         }
+                        scene.clear();
                         // The plan comes back with the session: the maze is where a plan outlives
                         // the run that wrote it, and a resumed turn with no list in it is the model
                         // picking up text without the work it was doing.
@@ -2890,8 +2907,8 @@ int main(int argc, char** argv) {
             const ssize_t n = ::read(STDIN_FILENO, rbuf, sizeof rbuf);
             if (n > 0) {
                 for (const Key& k : keys.feed(rbuf, static_cast<size_t>(n))) handle(k);
-            } else if (pfd.revents & (POLLHUP | POLLERR)) {
-                quit = true;   // the terminal went away
+            } else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN) || (pfd.revents & (POLLHUP | POLLERR))) {
+                quit = true;   // EOF or terminal went away
             }
         }
         if (keys.esc_pending() || keys.partial_pending()) {
@@ -2990,11 +3007,12 @@ int main(int argc, char** argv) {
         std::fwrite(s.data(), 1, s.size(), stdout);
         std::fflush(stdout);
     }
+    dd::core::set_sink({});
     const int exit_sig = g_sig.load();
     dd::tools::shell_kill_all();
     // A teardown that could not finish keeps a nonzero code whatever the signal was: exit 0 claims an
     // orderly stop, and a thread still holding a live call is not one.
-    if (busy()) std::_Exit(exit_sig ? 128 + exit_sig : 0);   // a call that would not stop still holds a thread
+    if (busy()) std::_Exit(exit_sig ? 128 + exit_sig : 1);   // a call that would not stop still holds a thread
     if (worker.joinable()) worker.join();
     if (cmd_thread.joinable()) cmd_thread.join();
     return exit_sig ? dd::core::exit_status_for(exit_sig) : 0;

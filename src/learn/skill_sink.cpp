@@ -7,6 +7,7 @@
 #include <system_error>
 
 #include "dd/core/yaml.hpp"
+#include "dd/learn/fsutil.hpp"
 #include "dd/tools/skill_provenance.hpp"
 
 namespace fs = std::filesystem;
@@ -46,6 +47,27 @@ std::string date_of(int64_t t) {
 bool learned(const std::map<std::string, std::string>& fm) {
     auto it = fm.find("origin");
     return it != fm.end() && core::unquote(it->second) == "learned";
+}
+
+static std::string yaml_scalar_safe(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    bool needs_quote = false;
+    for (char c : s) {
+        if (c == '\r' || c == '\n' || c == '\0') { out.push_back(' '); needs_quote = true; }
+        else {
+            if (c == ':' || c == '#' || c == '[' || c == ']' || c == '"' || c == '\'') needs_quote = true;
+            out.push_back(c);
+        }
+    }
+    if (!needs_quote) return out;
+    std::string q = "\"";
+    for (char c : out) {
+        if (c == '\\' || c == '"') q.push_back('\\');
+        q.push_back(c);
+    }
+    q.push_back('"');
+    return q;
 }
 
 }  // namespace
@@ -104,9 +126,11 @@ DraftRec SkillSink::write(const Draft& d, const Verdict& v, State state) const {
     }
 
     std::string tags;
-    for (const auto& t : d.tags) tags += (tags.empty() ? "" : ", ") + t;
-    std::string text = "---\nname: " + d.name + "\ndescription: " + d.gist + "\ntags: [" + tags + "]\norigin: learned\nstate: " + state_text(state) +
-                       "\nkind: " + d.kind + "\nepisode: " + d.episode.substr(0, 16) + "\ndigest: " + d.digest + "\ncreated: " + date_of(rec.ts) + "\n---\n\n" + d.body;
+    for (const auto& t : d.tags) tags += (tags.empty() ? "" : ", ") + yaml_scalar_safe(t);
+    std::string text = "---\nname: " + yaml_scalar_safe(d.name) + "\ndescription: " + yaml_scalar_safe(d.gist) +
+                       "\ntags: [" + tags + "]\norigin: learned\nstate: " + state_text(state) +
+                       "\nkind: " + yaml_scalar_safe(d.kind) + "\nepisode: " + d.episode.substr(0, 16) +
+                       "\ndigest: " + d.digest + "\ncreated: " + date_of(rec.ts) + "\n---\n\n" + d.body;
 
     const dd::tools::WriteOriginScope scope("learn_loop");   // this write is ours, not the model's
     fs::create_directories(target.parent_path(), ec);
@@ -115,22 +139,11 @@ DraftRec SkillSink::write(const Draft& d, const Verdict& v, State state) const {
         return rec;
     }
     const fs::path tmp = target.parent_path() / ".SKILL.md.tmp";   // dot-named: never taken for a skill
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        f << text;
-        f.flush();
-        if (!f) {
-            rec.verdict = "write failed";
-            fs::remove(tmp, ec);
-            return rec;
-        }
-    }
-    fs::rename(tmp, target, ec);   // atomic: a reader sees the old file or the new one
-    if (ec) {
-        rec.verdict = "write failed: " + ec.message();
-        fs::remove(tmp, ec);
+    if (!fsx::write_atomic(tmp, target, text)) {
+        rec.verdict = "write failed";
         return rec;
     }
+    fsx::sync_dir(target.parent_path());
     rec.accepted = true;
     rec.verdict = existed ? "updated" : "written";
     return rec;

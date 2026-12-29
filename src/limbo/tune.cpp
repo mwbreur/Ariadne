@@ -458,9 +458,24 @@ int cmd_tune(const Stack& s, const Options& o) {
     fs::copy_file(s.paths().conf(), bak, fs::copy_options::overwrite_existing, ec);
     if (ec) { s.out().bad("could not keep a copy of stack.conf", "— " + ec.message() + "; nothing written"); return 1; }
     const fs::path tmp = s.paths().conf().string() + ".tmp";
-    std::ofstream(tmp, std::ios::trunc) << next;
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        f << next;
+        f.flush();
+        if (!f) {
+            std::error_code rec;
+            fs::remove(tmp, rec);
+            s.out().bad("could not write stack.conf");
+            return 1;
+        }
+    }
     fs::rename(tmp, s.paths().conf(), ec);
-    if (ec) { s.out().bad("could not write stack.conf", "— " + ec.message()); return 1; }
+    if (ec) {
+        std::error_code rec;
+        fs::remove(tmp, rec);
+        s.out().bad("could not write stack.conf", "— " + ec.message());
+        return 1;
+    }
     s.out().ok("stack.conf sized for this card", "— " + keys_label(write) + " (before: " + bak.filename().string() + ")");
     return 0;
 }

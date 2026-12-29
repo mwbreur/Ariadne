@@ -96,6 +96,10 @@ std::string recv_message(CURL* c, int ms, bool& got, bool& closed) {
         if (rc != CURLE_OK) { closed = true; return {}; }
         if (meta && (meta->flags & CURLWS_CLOSE)) { closed = true; return {}; }
         if (meta && (meta->flags & (CURLWS_PING | CURLWS_PONG))) continue;   // curl answers pings itself
+        if (n > relay_detail::kMaxRelayMessage || msg.size() > relay_detail::kMaxRelayMessage - n) {
+            closed = true;
+            return {};
+        }
         msg.append(buf, n);
         if (meta && meta->bytesleft == 0 && !(meta->flags & CURLWS_CONT)) {
             got = true;
@@ -176,6 +180,15 @@ bool RelayClient::session(const std::atomic<int>& stop, std::string& why) {
     std::fprintf(stderr, "ariadne gateway: relay registered fp=%s… at %s\n", id_.fp_hex().substr(0, 16).c_str(), url_.c_str());
 
     auto out = std::make_shared<Outbox>();
+    struct OutboxGuard {
+        std::shared_ptr<Outbox> o;
+        ~OutboxGuard() {
+            o->dead.store(1, std::memory_order_release);
+            const auto deadline = Clock::now() + std::chrono::seconds(30);
+            while (o->inflight.load(std::memory_order_acquire) > 0 && Clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    } out_guard{out};
     auto last_ping = Clock::now();
     while (stop.load(std::memory_order_relaxed) == 0) {
         std::string frame;
@@ -211,14 +224,14 @@ bool RelayClient::session(const std::atomic<int>& stop, std::string& why) {
         // The bearer the relay passed along ("auth") is ignored on purpose: via_relay
         // makes every command authenticate by an e2e session, never by token.
         std::thread([out, answer, body = str_of(core::json_get(f, "body")), this] {
-            const Reply r = gw_.command(body, std::string(), true);
-            std::string frame = answer(r.status, r.body);
-            // A reply the session can no longer send is dropped, not held: the ring has
-            // no drainer once session() returns, and spinning on it is a leaked thread.
-            // `stop` is not capturable here: this thread outlives session(), and `stop` is
-            // the caller's atomic. The outbox's own dead flag is the lifetime-safe signal,
-            // set when session() returns.
-            relay_detail::publish_reply(*out, frame, out->dead, 5000);
+            try {
+                const Reply r = gw_.command(body, std::string(), true);
+                std::string frame = answer(r.status, r.body);
+                relay_detail::publish_reply(*out, frame, out->dead, 5000);
+            } catch (...) {
+                std::string frame = answer(500, R"({"error":"internal gateway error"})");
+                relay_detail::publish_reply(*out, frame, out->dead, 1000);
+            }
             out->inflight.fetch_sub(1, std::memory_order_acq_rel);
         }).detach();
     }

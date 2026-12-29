@@ -16,8 +16,8 @@ namespace {
 // absolute paths shrink to their last two components, the home prefix to ~, runs of space to one
 std::string normalise(const std::string& in, const std::string& home, size_t cap) {
     std::string s = in;
-    if (!home.empty())
-        for (size_t p; (p = s.find(home)) != std::string::npos;) s.replace(p, home.size(), "~");
+    if (!home.empty() && home != "~")
+        for (size_t p = 0; (p = s.find(home, p)) != std::string::npos; p += 1) s.replace(p, home.size(), "~");
     std::string out;
     size_t i = 0;
     while (i < s.size()) {

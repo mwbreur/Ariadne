@@ -244,7 +244,8 @@ void keep_complete_tool_calls(core::Message& m) {
     for (auto it = m.tool_calls.begin(); it != m.tool_calls.end();) {
         bool whole = true;
         try {
-            (void)core::json_parse(it->arguments);
+            const core::Json parsed = core::json_parse_strict(it->arguments);
+            if (parsed.type != core::Json::Obj) whole = false;
         } catch (...) {
             whole = false;
         }
@@ -384,7 +385,8 @@ Attribution ariadne_attribution() {
 bool files_usage_by_app(const std::string& base_url) {
     const std::string h = host_of(base_url);
     static const std::string kHost = "openrouter.ai";
-    return h == kHost || (h.size() > kHost.size() && h.compare(h.size() - kHost.size(), kHost.size(), "." + kHost) == 0);
+    static const std::string kDotHost = "." + kHost;
+    return h == kHost || (h.size() > kDotHost.size() && h.compare(h.size() - kDotHost.size(), kDotHost.size(), kDotHost) == 0);
 }
 
 Attribution attribution_for(const std::string& base_url, Attribution configured) {
@@ -556,7 +558,10 @@ core::Message HttpLLM::chat(const std::vector<core::Message>& messages, const Js
         if (!c) throw std::runtime_error("curl: out of memory for handle");
         struct CurlGuard { CURL* c; ~CurlGuard() { curl_easy_cleanup(c); } } guard{c};
         struct curl_slist* hdrs = curl_slist_append(nullptr, "Content-Type: application/json");
-        if (!api_key.empty()) hdrs = curl_slist_append(hdrs, ("Authorization: Bearer " + api_key).c_str());
+        if (!api_key.empty()) {
+            const std::string safe_key = header_safe(api_key);
+            if (!safe_key.empty()) hdrs = curl_slist_append(hdrs, ("Authorization: Bearer " + safe_key).c_str());
+        }
         // Who this traffic belongs to, when the operator (or Ariadne's own default) named an
         // app: a provider that files by Referer shows "Unknown" for every un-attributed call.
         for (const std::string& h : attribution_headers()) hdrs = curl_slist_append(hdrs, h.c_str());
@@ -600,8 +605,20 @@ core::Message HttpLLM::chat(const std::vector<core::Message>& messages, const Js
         // upstream provider that died before its first token comes back that way. Read as an
         // answer, the turn ends with an empty assistant message and the loop moves on as if the
         // model had said nothing -- a dead turn with no cause on screen.
-        const bool bodiless = f == WireFailure::None && !sink.cs.saw_data() && !sink.cs.done() &&
-                              sink.raw.find("\"error\"") != std::string::npos;
+        // A bodyless provider error is a JSON object with top-level "error" and no usable "choices",
+        // never merely a valid completion whose text mentions "\"error\"".
+        bool bodiless = false;
+        if (f == WireFailure::None && !sink.cs.saw_data() && !sink.cs.done() &&
+            sink.raw.find("\"error\"") != std::string::npos) {
+            try {
+                const Json raw_j = core::json_parse(sink.raw);
+                const Json* err_f = core::json_get(raw_j, "error");
+                const Json* ch_f = core::json_get(raw_j, "choices");
+                bodiless = err_f != nullptr && (!ch_f || ch_f->type != Json::Arr || ch_f->arr.empty());
+            } catch (...) {
+                bodiless = false;
+            }
+        }
         if (bodiless) f = WireFailure::Transient;   // nothing was spoken: a second send can differ
         // The provider's own failure before its first token, told apart from a socket fact by the
         // response line: a provider always answered something (2xx), a cut socket never did.
@@ -682,7 +699,10 @@ core::Message HttpLLM::chat(const std::vector<core::Message>& messages, const Js
                 core::obj_set(rec, "reasoning_bytes", core::json_num(static_cast<double>(assistant.reasoning.size())));
                 core::obj_set(rec, "prompt_tokens", core::json_num(num_at(resp, "usage", "prompt_tokens")));
                 core::obj_set(rec, "completion_tokens", core::json_num(num_at(resp, "usage", "completion_tokens")));
-                core::obj_set(rec, "cached_tokens", core::json_num(num_at(resp, "timings", "cache_n")));
+                core::obj_set(rec, "cached_tokens", core::json_num(static_cast<double>(
+                    num_at(resp, "timings", "cache_n") > 0
+                        ? num_at(resp, "timings", "cache_n")
+                        : (core::json_get(resp, "usage") ? num_at(*core::json_get(resp, "usage"), "prompt_tokens_details", "cached_tokens") : 0.0))));
                 core::obj_set(rec, "waited_ms", core::json_num(waited_ms));
             });
             return assistant;

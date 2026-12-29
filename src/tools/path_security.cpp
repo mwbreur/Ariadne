@@ -42,6 +42,7 @@ std::optional<std::string> validate_within_dir(const std::filesystem::path& path
 }
 
 bool has_traversal_component(const std::string& path_str) {
+    if (path_str.find('\0') != std::string::npos) return true;
     std::filesystem::path p(path_str);
     for (auto it = p.begin(), e = p.end(); it != e; ++it) {
         if (*it == "..") return true;

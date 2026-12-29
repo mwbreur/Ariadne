@@ -36,15 +36,23 @@ static std::string first_body_line(const std::string& content) {
     return {};
 }
 
+static std::string utf8_prefix(const std::string& s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return s;
+    size_t n = max_bytes;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;
+    return s.substr(0, n);
+}
+
 // Python: rel = skill_md.relative_to(root); parts = rel.parts; if len>=3 -> parts[0].
 // Implemented by string prefix-strip + '/' split (no path::relative_to here).
 static std::string category_from_path(const std::filesystem::path& skill_md,
                                       const std::filesystem::path& root) {
     auto sroot = root.string();
+    while (sroot.size() > 1 && sroot.back() == '/') sroot.pop_back();
     auto spath = skill_md.string();
-    if (spath.rfind(sroot, 0) != 0) return {};
-    auto rel = spath.substr(sroot.size());
-    while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
+    const std::string pfx = (sroot == "/") ? "/" : (sroot + "/");
+    if (spath.rfind(pfx, 0) != 0) return {};
+    auto rel = spath.substr(pfx.size());
     std::vector<std::string> parts;
     std::stringstream ss(rel);
     std::string tok;
@@ -84,7 +92,7 @@ std::vector<Skill> Scanner::scan() const {
             if (auto it = fm.find("name"); it != fm.end())
                 name = dd::core::unquote(it->second);
             if (name.empty()) name = skill_md.parent_path().filename().string();
-            if (name.size() > MAX_NAME) name.resize(MAX_NAME);
+            if (name.size() > MAX_NAME) name = utf8_prefix(name, MAX_NAME);
             if (seen.count(name)) continue;
             seen.insert(name);
 
@@ -92,7 +100,7 @@ std::vector<Skill> Scanner::scan() const {
             if (auto it = fm.find("description"); it != fm.end())
                 desc = dd::core::unquote(it->second);
             if (desc.empty()) desc = first_body_line(content);
-            if (desc.size() > MAX_DESC) desc = desc.substr(0, MAX_DESC - 3) + "...";
+            if (desc.size() > MAX_DESC) desc = utf8_prefix(desc, MAX_DESC - 3) + "...";
 
             Skill s;
             s.name = std::move(name);

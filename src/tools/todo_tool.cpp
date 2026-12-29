@@ -109,8 +109,7 @@ bool TodoStore::has_items() const { return !items.empty(); }
 
 std::vector<TodoItem> TodoStore::write(const core::Json& todos_arr, bool merge) {
     if (todos_arr.type != Json::Arr) {
-        items.clear();
-        return read();
+        return read();   // leave active list intact on malformed non-array input
     }
 
     if (!merge) {

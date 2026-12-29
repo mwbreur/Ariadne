@@ -36,6 +36,9 @@ struct ServiceOptions {
     std::filesystem::path skills_root;   // <home>/skills
     std::string home_dir, project_dir;   // for the reviewer's private-path rule
     bool feedback = true, author = true;
+    // Share the ledger safely across all concurrent Ariadne instances on the same home via
+    // short-lived per-operation kernel flock(2) on <dir>/LOCK (never exclusive process ownership).
+    bool shared = true;
     // Governance is not drafting. Probation, dormancy and demand demotion read the journal and rewrite a
     // SKILL.md's state; they must keep running when drafting is off, or a hub the offer bar keeps surfacing
     // sits in probation until a 60-day timer clears it.

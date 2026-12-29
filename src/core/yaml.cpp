@@ -96,6 +96,17 @@ static bool block_scalar_head(const std::string& v, bool& folded, char& chomp, i
 
 // The lines of a block scalar: everything more indented than its key (blank lines belong). Literal keeps the lines,
 // folded joins them with a space (a blank line is a newline); the head line's chomping mark decides the tail.
+static size_t indent_bytes(const std::string& line, int target_cols) {
+    int cols = 0;
+    size_t i = 0;
+    for (; i < line.size() && cols < target_cols; ++i) {
+        if (line[i] == ' ') ++cols;
+        else if (line[i] == '\t') cols += 2;
+        else break;
+    }
+    return i;
+}
+
 static std::string block_scalar(const std::vector<std::string>& lines, size_t from, int key_indent, bool folded, char chomp, int expl, size_t& next) {
     std::vector<std::string> body;
     size_t m = from;
@@ -119,7 +130,7 @@ static std::string block_scalar(const std::vector<std::string>& lines, size_t fr
     bool joined = false;   // folded: the previous line was text the next one continues
     bool first = true;
     for (const auto& l : body) {
-        const std::string stripped = l.empty() ? std::string() : l.substr(std::min(l.size(), static_cast<size_t>(common)));
+        const std::string stripped = l.empty() ? std::string() : l.substr(indent_bytes(l, common));
         if (!folded) {
             if (!first) out += '\n';
             out += stripped;
@@ -152,7 +163,8 @@ std::map<std::string, std::string> parse_frontmatter(const std::string& content)
     if (end == std::string::npos) return top;
 
     size_t i = 0;
-    if (content.size() >= 3 && (unsigned char)content[0] == 0xEF) i = 3;
+    if (content.size() >= 3 && (unsigned char)content[0] == 0xEF &&
+        (unsigned char)content[1] == 0xBB && (unsigned char)content[2] == 0xBF) i = 3;
     auto nl = content.find('\n', i);
     size_t j = (nl == std::string::npos) ? content.size() : nl + 1;
     std::vector<std::string> lines;
@@ -189,7 +201,7 @@ std::map<std::string, std::string> parse_frontmatter(const std::string& content)
             size_t m = k + 1;
             for (; m < lines.size(); ++m) {
                 const std::string tt = trim(lines[m]);
-                if (tt.empty()) continue;
+                if (tt.empty() || tt[0] == '#') continue;
                 if (tt[0] != '-' || (tt.size() > 1 && tt[1] != ' ')) break;
                 items += (items.empty() ? "" : ", ") + unquote(trim(tt.substr(1)));
             }

@@ -625,7 +625,15 @@ std::optional<Delivery> Router::late() {
     inflight_->delivered = true;
     if (inflight_->result.block.empty()) return take_carry();   // it answered, and there was nothing there
     const size_t left = policy_.max_turn_tokens > ws_.turn_tokens() ? policy_.max_turn_tokens - ws_.turn_tokens() : 0;
-    if (left < 100) return take_carry();   // no room this turn: it waits in the carry, not on the floor
+    if (left < 100) {
+        // No room this turn: keep it in the carry queue so the next turn receives it.
+        carry_.push_back(inflight_);
+        if (carry_.size() > 3) {
+            carry_.erase(carry_.begin());
+            ++stats_.deep_dropped;
+        }
+        return take_carry();
+    }
     Delivery d;
     d.deep = inflight_->result;
     d.note = d.deep.block;

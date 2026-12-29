@@ -36,10 +36,10 @@ inline std::filesystem::path lock_path_for(const std::filesystem::path& p) {
 class FileLock {
 public:
     explicit FileLock(const std::filesystem::path& path)
-        : fd_(::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600)) {
+        : fd_(::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)) {
         if (fd_ >= 0) {
-            ::fchmod(fd_, 0600);
             while (::flock(fd_, LOCK_EX) != 0 && errno == EINTR) {}
+            ::fchmod(fd_, 0600);
         }
     }
     // Non-blocking twin: LOCK_NB, and a lock another holder already owns is not taken.
@@ -47,10 +47,10 @@ public:
     // owns the lock" — a tick that finds the tick lock busy must skip, not wait.
     struct try_lock_t {};
     FileLock(const std::filesystem::path& path, try_lock_t)
-        : fd_(::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600)) {
+        : fd_(::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)) {
         if (fd_ >= 0) {
-            ::fchmod(fd_, 0600);
             if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) { ::close(fd_); fd_ = -1; }   // EWOULDBLOCK or any failure: held elsewhere
+            else { ::fchmod(fd_, 0600); }
         }
     }
     ~FileLock() {

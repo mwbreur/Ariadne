@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
@@ -61,7 +62,21 @@ int open_at(const std::string& p) noexcept {
     if (p.empty()) return -1;
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(p).parent_path(), ec);
-    return ::open(p.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    return ::open(p.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+}
+
+// Keep a tiny retired-fd window and track active writers so rotate_if_due()/close() never close
+// a descriptor while another thread is mid-write (prevents logging into a reused unrelated fd).
+std::atomic<uint64_t> g_in_flight{0};
+struct InFlightGuard {
+    InFlightGuard() noexcept { g_in_flight.fetch_add(1, std::memory_order_acq_rel); }
+    ~InFlightGuard() noexcept { g_in_flight.fetch_sub(1, std::memory_order_release); }
+};
+
+void close_when_idle(int fd) noexcept {
+    if (fd < 0) return;
+    while (g_in_flight.load(std::memory_order_acquire) != 0) {}
+    ::close(fd);
 }
 
 void rotate_if_due(int fd) noexcept {
@@ -73,7 +88,7 @@ void rotate_if_due(int fd) noexcept {
         const int fresh = open_at(g_path);
         if (fresh >= 0) {
             const int prev = g_fd.exchange(fresh, std::memory_order_acq_rel);
-            if (prev >= 0) ::close(prev);
+            close_when_idle(prev);
         }
     }
     g_rotating.store(false, std::memory_order_release);
@@ -122,7 +137,7 @@ void init(const std::string& path, Level level) {
 
 void close() noexcept {
     const int fd = g_fd.exchange(-1, std::memory_order_acq_rel);
-    if (fd >= 0) ::close(fd);
+    close_when_idle(fd);
 }
 
 void context(const std::string& key, const std::string& value) {
@@ -171,75 +186,77 @@ std::uint64_t written() noexcept { return g_written.load(std::memory_order_relax
 std::uint64_t lost() noexcept { return g_lost.load(std::memory_order_relaxed); }
 
 void write_record(Json& r, Level l, const char* cat, const char* ev) noexcept {
-    const int fd = sink();
-    if (fd < 0) { g_lost.fetch_add(1, std::memory_order_relaxed); return; }
-    // The call site's fields are already in r; the envelope is stamped around them. Insertion order
-    // puts the envelope first in the file, which is what a human tail wants to read.
-    Json out = json_obj();
-    obj_set(out, "t", json_num(now_s()));
-    obj_set(out, "lvl", json_str(word(l)));
-    obj_set(out, "cat", json_str(cat ? cat : "-"));
-    obj_set(out, "ev", json_str(ev ? ev : "-"));
-    obj_set(out, "pid", json_num(static_cast<double>(::getpid())));
-    obj_set(out, "tid", json_num(static_cast<double>(tid())));
-    for (const auto& [k, v] : g_context) obj_set(out, k, json_str(v));
-    for (const auto& [k, v] : r.obj) obj_set(out, k, *v);
-
-    std::string line;
+    bool need_rotate = false;
+    int rotate_fd = -1;
     try {
-        line = json_dump(out);
+        InFlightGuard guard;
+        const int fd = sink();
+        if (fd < 0) { g_lost.fetch_add(1, std::memory_order_relaxed); return; }
+        static const pid_t kPid = ::getpid();
+        thread_local const long kTid = tid();
+        // The call site's fields are already in r; the envelope is stamped around them. Insertion order
+        // puts the envelope first in the file, which is what a human tail wants to read.
+        Json out = json_obj();
+        obj_set(out, "t", json_num(now_s()));
+        obj_set(out, "lvl", json_str(word(l)));
+        obj_set(out, "cat", json_str(cat ? cat : "-"));
+        obj_set(out, "ev", json_str(ev ? ev : "-"));
+        obj_set(out, "pid", json_num(static_cast<double>(kPid)));
+        obj_set(out, "tid", json_num(static_cast<double>(kTid)));
+        for (const auto& [k, v] : g_context) obj_set(out, k, json_str(v));
+        for (const auto& [k, v] : r.obj) obj_set(out, k, *v);
+
+        std::string line = json_dump(out);
+        if (line.size() + 1 > kMaxRecord) {
+            // Cut, do not split: keep the envelope, carry the overflow as a string field so the line
+            // stays parseable JSON and the reader can see that something was cut.
+            const std::string keep = line;
+            size_t want = kMaxRecord - 400;
+            for (;;) {
+                Json cut = json_obj();
+                obj_set(cut, "t", json_num(now_s()));
+                obj_set(cut, "lvl", json_str(word(l)));
+                obj_set(cut, "cat", json_str(cat ? cat : "-"));
+                obj_set(cut, "ev", json_str(ev ? ev : "-"));
+                obj_set(cut, "pid", json_num(static_cast<double>(kPid)));
+                obj_set(cut, "tid", json_num(static_cast<double>(kTid)));
+                for (const auto& [k, v] : g_context) obj_set(cut, k, json_str(v));
+                obj_set(cut, "cut", json_bool(true));
+                obj_set(cut, "bytes", json_num(static_cast<double>(keep.size())));
+                if (want > 0) obj_set(cut, "raw", json_str(head(keep, want)));
+                line = json_dump(cut);
+                if (line.size() + 1 <= kMaxRecord || want == 0) break;
+                want = want > 512 ? want / 2 : 0;   // the worst case: escaping every byte
+            }
+            if (line.size() + 1 > kMaxRecord) {   // the envelope alone is over the cap: say so, write nothing
+                g_lost.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+        line.push_back('\n');
+
+        ssize_t n;
+        do {
+            n = ::write(fd, line.data(), line.size());
+        } while (n < 0 && errno == EINTR);
+        if (n != static_cast<ssize_t>(line.size())) {
+            // A short write would leave a half line; count it and drop the tail rather than emit it.
+            g_lost.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        g_written.fetch_add(1, std::memory_order_relaxed);
+
+        static thread_local int since_check = 0;
+        if (++since_check >= kRotateEvery) {
+            since_check = 0;
+            need_rotate = true;
+            rotate_fd = fd;
+        }
     } catch (...) {
         g_lost.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    if (line.size() + 1 > kMaxRecord) {
-        // Cut, do not split: keep the envelope, carry the overflow as a string field so the line
-        // stays parseable JSON and the reader can see that something was cut. The head shrinks
-        // until the dumped line fits: a body of quotes and backslashes grows under escaping, and a
-        // line over the cap would be the one thing this writer promises never to write.
-        const std::string keep = line;
-        size_t want = kMaxRecord - 400;
-        for (;;) {
-            Json cut = json_obj();
-            obj_set(cut, "t", json_num(now_s()));
-            obj_set(cut, "lvl", json_str(word(l)));
-            obj_set(cut, "cat", json_str(cat ? cat : "-"));
-            obj_set(cut, "ev", json_str(ev ? ev : "-"));
-            obj_set(cut, "pid", json_num(static_cast<double>(::getpid())));
-            obj_set(cut, "tid", json_num(static_cast<double>(tid())));
-            for (const auto& [k, v] : g_context) obj_set(cut, k, json_str(v));
-            obj_set(cut, "cut", json_bool(true));
-            obj_set(cut, "bytes", json_num(static_cast<double>(keep.size())));
-            if (want > 0) obj_set(cut, "raw", json_str(head(keep, want)));
-            try {
-                line = json_dump(cut);
-            } catch (...) {
-                g_lost.fetch_add(1, std::memory_order_relaxed);
-                return;
-            }
-            if (line.size() + 1 <= kMaxRecord || want == 0) break;
-            want = want > 512 ? want / 2 : 0;   // the worst case: escaping every byte
-        }
-        if (line.size() + 1 > kMaxRecord) {   // the envelope alone is over the cap: say so, write nothing
-            g_lost.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-    }
-    line.push_back('\n');
-
-    ssize_t n = ::write(fd, line.data(), line.size());
-    if (n != static_cast<ssize_t>(line.size())) {
-        // A short write would leave a half line; count it and drop the tail rather than emit it.
-        g_lost.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    g_written.fetch_add(1, std::memory_order_relaxed);
-
-    static thread_local int since_check = 0;
-    if (++since_check >= kRotateEvery) {
-        since_check = 0;
-        rotate_if_due(fd);
-    }
+    if (need_rotate) rotate_if_due(rotate_fd);
 }
 
 void emit(Level l, const char* cat, const char* ev, std::initializer_list<Field> fields) {

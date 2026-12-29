@@ -150,9 +150,12 @@ std::string annotate_edited(const std::string& content, const std::string& origi
 bool is_learned_skill(const std::string& path, const std::optional<std::string>& root) {
     if (!root) return false;
     if (fs::path(path).filename() != "SKILL.md") return false;
-    const std::string p = fs::weakly_canonical(fs::path(path)).string();
-    const std::string r = fs::weakly_canonical(fs::path(*root)).string();
-    return r.size() < p.size() && p.rfind(r + "/", 0) == 0;
+    std::error_code ec1, ec2;
+    const std::string p = fs::weakly_canonical(fs::path(path), ec1).string();
+    const std::string r = fs::weakly_canonical(fs::path(*root), ec2).string();
+    if (ec1 || ec2 || r.empty()) return false;
+    const std::string prefix = (r.back() == '/') ? r : (r + "/");
+    return p.size() > prefix.size() && p.rfind(prefix, 0) == 0;
 }
 
 // The label for a committed file's op, for the error that names a partial commit.
@@ -167,7 +170,7 @@ std::vector<std::string> split_patch_lines(const std::string& text) {
         out.push_back(text.substr(pos, nl - pos));
         pos = nl + 1;
     }
-    if (!out.empty() && out.back().back() == '\r') out.back().pop_back();
+    if (!out.empty() && !out.back().empty() && out.back().back() == '\r') out.back().pop_back();
     return out;
 }
 
@@ -197,7 +200,7 @@ std::optional<std::string> dropped_hunks(const std::string& patch_text) {
             }
             continue;
         }
-        if (after_move && (line.front() == '+' || line.front() == '-' || line.front() == ' ' || line.rfind("@@", 0) == 0))
+        if (after_move && !line.empty() && (line.front() == '+' || line.front() == '-' || line.front() == ' ' || line.rfind("@@", 0) == 0))
             return "Move File: " + moved + " takes no hunks — the format attaches hunks to Update and Add only. "
                    "Move the file, then Update the new path.";
     }
@@ -232,13 +235,20 @@ std::optional<std::string> plan_one(const PatchOperation& op, Planned& pl, const
     if (has_traversal_component(op.file_path))
         return op_label(op) + ": path contains '..': " + op.file_path;
     const std::string dest = op.new_path ? *op.new_path : op.file_path;
+    auto canon_key = [](const std::string& p) {
+        std::error_code ec;
+        const auto c = fs::weakly_canonical(fs::path(p), ec);
+        return ec ? fs::path(p).lexically_normal().string() : c.string();
+    };
+    const std::string src_key = canon_key(op.file_path);
+    const std::string dst_key = canon_key(dest);
     if (op.operation == OperationType::MOVE) {
         if (has_traversal_component(dest))
             return op_label(op) + ": destination contains '..': " + dest;
-        if (dest == op.file_path)
+        if (src_key == dst_key)
             return op_label(op) + ": source and destination are the same path";
     }
-    if (!opt.root.empty() && (op.operation == OperationType::DELETE || op.operation == OperationType::MOVE)) {
+    if (!opt.root.empty()) {
         for (const std::string& p : {op.file_path, dest}) {
             if (const auto esc = validate_within_dir(p, opt.root)) return op_label(op) + ": " + *esc;
         }
@@ -251,6 +261,8 @@ std::optional<std::string> plan_one(const PatchOperation& op, Planned& pl, const
     switch (op.operation) {
         case OperationType::ADD: {
             if (pl.staged.count(dest)) return "the patch writes " + dest + " twice";
+            for (const auto& rm : pl.removes)
+                if (canon_key(rm) == dst_key) return "the patch deletes and writes " + dest + "; split them";
             std::string body;
             for (const auto& h : op.hunks)
                 for (const auto& l : h.lines)
@@ -260,7 +272,8 @@ std::optional<std::string> plan_one(const PatchOperation& op, Planned& pl, const
                     }
             if (body.empty()) return "Add File: " + dest + " has no content";
             body += "\n";
-            if (fs::exists(dest, ec)) return "Add File: " + dest + " already exists (use Update File)";
+            if (const auto ls = fs::symlink_status(dest, ec); !ec && fs::exists(ls))
+                return "Add File: " + dest + " already exists (use Update File)";
             pl.staged[dest] = body;
             pl.order.push_back({dest, "Add", body.size()});
             return std::nullopt;

@@ -295,13 +295,8 @@ long TapeEngine::fast_layer() const {
     long f = cfg_.fast_layer_tokens;
     if (f <= 0) {
         f = window();
-        // A live pool is the truth the window is not: limbo's positions are shared by every slot and
-        // every client, so a per-slot window overstates what this session may fill — prewarm fired
-        // exactly when the pool could no longer hold the next epoch (Admit::NoRoom). Scale to what is
-        // ours: the pool minus what other clients hold (their slots are in the probe's /slots reading),
-        // minus what the sidekick actually holds — the prime is this session's only second copy, and
-        // start_prep() skips it when the free pool cannot hold the epoch, so an empty sidekick leaves
-        // the whole window to the tape instead of a flat half of the pool.
+        // A live pool is the truth the window is not: scale to what is ours (pool minus other
+        // clients' slots, minus what the sidekick actually holds — contract asserted by context_test).
         const Endpoint::PoolSnapshot& snap = ep_.pool_snapshot();
         if (snap.live) {
             long others = 0, side = 0;
@@ -394,7 +389,8 @@ TapeStats TapeEngine::compute_stats() const {
     if (soaker_) {
         const auto st = soaker_->stats();
         s.soaked = st.written;
-        s.soak_queue = st.queued - st.written - st.spooled;
+        const uint64_t done = st.written + st.spooled;
+        s.soak_queue = st.queued >= done ? (st.queued - done) : 0;
         s.spooled = st.spooled;
         s.edges = st.edges;
         s.unledgered = st.unledgered;
@@ -1117,7 +1113,7 @@ void TapeEngine::start_prep() {
             // Limbo would answer Admit::NoRoom and main would cold-reprefill either way — the built
             // epoch still lands at the next turn start, and main keeps its prefix cache where it is.
             const Endpoint::PoolSnapshot& snap = ep_.pool_snapshot();
-            if (snap.live && snap.free > 0 && snap.free < next_tokens)
+            if (snap.live && snap.free >= 0 && snap.free < next_tokens)
                 cold = "prime skipped: free pool " + thousands(snap.free) + " < next epoch " + thousands(next_tokens);
             else
                 p->warmed = llm_.prime(std::move(body), &prep_cancel_, 900000);
@@ -1155,6 +1151,11 @@ void TapeEngine::reset() {
     plan_item_.reset();
     plan_on_tape_.clear();
     plan_rev_ = 0;
+    rebases_ = rebases_skipped_ = 0;
+    rebase_last_.clear();
+    steered_ = 0;
+    skipped_gen_ = 0;
+    drop_pending_ = false;
     tokens_ = prompt_ = reused_ = 0;
     tool_chars_ = 0;
     if (router_) router_->on(know::SessionStarted{});
@@ -1171,6 +1172,7 @@ std::vector<TapeEngine::SessionRef> TapeEngine::recent_sessions(const std::strin
         if (page.size() < 500) break;
     }
     for (const auto& r : rows) {   // auto:turn:<session>:<hex ts>
+        if (r.label.size() <= 10 || r.label.rfind("auto:turn:", 0) != 0) continue;
         const std::string rest = r.label.substr(10);
         const size_t c = rest.rfind(':');
         if (c == std::string::npos) continue;
@@ -1227,8 +1229,18 @@ bool TapeEngine::resume(const std::string& session_id, std::string* why) {
     render_ = Renderer(cfg_.render, [m = mem_] { return m && m->up(); }, [this](Item& it) { soak(it); }, spill_.get());
     tape_.reset();
     ledger_.clear();
+    last_recall_.clear();
     injection_.clear();
     question_.clear();
+    plan_.clear();
+    plan_item_.reset();
+    plan_on_tape_.clear();
+    plan_rev_ = 0;
+    rebases_ = rebases_skipped_ = 0;
+    rebase_last_.clear();
+    steered_ = 0;
+    skipped_gen_ = 0;
+    drop_pending_ = false;
     tokens_ = prompt_ = reused_ = 0;
     tool_chars_ = 0;
     if (router_) router_->on(know::SessionStarted{});

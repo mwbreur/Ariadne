@@ -110,7 +110,7 @@ Message message_from_json(const Json& j) {
                     const std::string uri = u->str;
                     const std::size_t semi = uri.find(';');
                     const std::size_t comma = uri.find(',');
-                    if (uri.rfind("data:", 0) == 0 && semi != std::string::npos && comma != std::string::npos)
+                    if (uri.rfind("data:", 0) == 0 && semi != std::string::npos && comma != std::string::npos && semi < comma)
                         ir.mime = uri.substr(5, semi - 5);
                     if (comma != std::string::npos) ir.b64 = uri.substr(comma + 1);
                     if (!ir.b64.empty()) m.images.push_back(std::move(ir));

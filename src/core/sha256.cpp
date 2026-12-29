@@ -140,6 +140,7 @@ namespace sha256 {
 const char* level() { return kernel().name; }
 
 bool force(const char* name) {
+    if (!name) return false;
     for (const Kernel* k : {&kShani, &kScalar})
         if (std::strcmp(k->name, name) == 0 && has(*k)) {
             slot().store(k, std::memory_order_relaxed);

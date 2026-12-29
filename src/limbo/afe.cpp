@@ -1,9 +1,11 @@
 // src/limbo/afe.cpp — mazemaker's AFE model on :8888. py: daedalus_cli/stack_afe.py.
 #include "dd/limbo/afe.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -121,9 +123,20 @@ void share_key_with_pod() {
     if (fs::exists(dst, ec) && read_file(dst) == data) return;
     fs::create_directories(dst.parent_path(), ec);
     const fs::path tmp = dst.string() + ".tmp";
-    { std::ofstream(tmp, std::ios::binary | std::ios::trunc) << data; }
-    ::chmod(tmp.c_str(), 0600);
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    size_t off = 0;
+    bool ok = true;
+    while (off < data.size()) {
+        const ssize_t n = ::write(fd, data.data() + off, data.size() - off);
+        if (n < 0) { if (errno == EINTR) continue; ok = false; break; }
+        off += static_cast<size_t>(n);
+    }
+    ok = ok && ::fsync(fd) == 0;
+    ok = (::close(fd) == 0) && ok;
+    if (!ok) { ::unlink(tmp.c_str()); return; }
     fs::rename(tmp, dst, ec);
+    if (ec) ::unlink(tmp.c_str());
 }
 
 long vram_used_mib() {

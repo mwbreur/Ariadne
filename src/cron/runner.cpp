@@ -175,8 +175,13 @@ static std::pair<int, std::string> spawn_captured(const std::vector<std::string>
                                                   const std::filesystem::path& cwd,
                                                   long long timeout_s) {
     int outp[2], errp[2];
-    if (::pipe2(outp, O_CLOEXEC) != 0 || ::pipe2(errp, O_CLOEXEC) != 0)
+    if (::pipe2(outp, O_CLOEXEC) != 0)
         return {-1, "Script execution failed: pipe2"};
+    if (::pipe2(errp, O_CLOEXEC) != 0) {
+        ::close(outp[0]);
+        ::close(outp[1]);
+        return {-1, "Script execution failed: pipe2"};
+    }
 
     std::vector<char*> args;
     for (const auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));

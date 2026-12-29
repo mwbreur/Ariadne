@@ -258,12 +258,20 @@ Json json_parse(const std::string& text) {
     return v;
 }
 
+Json json_parse_strict(const std::string& text) {
+    size_t i = 0;
+    auto v = parse_value(text, i, 0);
+    skip_ws(text, i);
+    if (i != text.size()) throw std::runtime_error("unexpected trailing data in JSON");
+    return v;
+}
+
 // Tool-call arguments come from the model, which stops mid-value when it runs
 // out of output budget. Salvage instead of throwing: the caller learns the
 // document was repaired and refuses the call, so the turn keeps going.
 Json json_parse_args(const std::string& text, bool& repaired) {
     try {
-        Json j = json_parse(text);
+        Json j = json_parse_strict(text);
         repaired = false;
         return j;
     } catch (...) {}
@@ -285,9 +293,11 @@ static void dump_str(const Json& v, std::string& out, int depth) {
         case Json::Null: out += "null"; break;
         case Json::Bool: out += v.b ? "true" : "false"; break;
         case Json::Num: {
-            if (v.num == (long long)v.num && std::abs(v.num) < 1e15)
-                out += std::to_string((long long)v.num);
-            else {
+            if (!std::isfinite(v.num)) {
+                out += "null";
+            } else if (std::abs(v.num) < 1e15 && v.num == static_cast<double>(static_cast<long long>(v.num))) {
+                out += std::to_string(static_cast<long long>(v.num));
+            } else {
                 std::ostringstream os; os.precision(17); os << v.num; out += os.str();
             }
         } break;

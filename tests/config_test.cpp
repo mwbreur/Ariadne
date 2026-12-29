@@ -4,6 +4,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 using namespace dd;
 using namespace dd::core;
@@ -160,6 +161,89 @@ int main() {
             "  keywords: [if, else\n"
             "  other: kept\n"));
         CHECK(t.get_string("a.other") == "kept", "an unterminated list does not eat its sibling");
+    }
+
+    // Multiline quoted scalars: '#' on a continuation line is literal text when the quote
+    // closes on that same line. Pinned after the 2026-12-26 audit regression (23b7bf6),
+    // where strip_comment() ran per continuation line without quote context, cut the
+    // closing quote, and folded the rest of the file into the scalar — mcp_servers and
+    // everything after it vanished with no error at all.
+    {
+        Config t(parse_yaml(
+            "agent:\n"
+            "  system_prompt: 'First line\n"
+            "    This contains # literal text and closes here'\n"
+            "  retry:\n"
+            "    attempts: 9\n"
+            "memory:\n"
+            "  turn_recall: true\n"
+            "skills:\n"
+            "  enabled: true\n"
+            "mcp_servers:\n"
+            "  mazemaker:\n"
+            "    enabled: true\n"
+            "    url: http://127.0.0.1:8765/mcp\n"));
+        CHECK(t.get_string("agent.system_prompt").find("# literal") != std::string::npos,
+              "the # inside the quoted scalar stays");
+        CHECK(t.get_int("agent.retry.attempts") == 9, "retry survives a # in a quoted continuation");
+        CHECK(t.get_bool("memory.turn_recall"), "memory survives a # in a quoted continuation");
+        CHECK(t.get_bool("skills.enabled"), "skills survives a # in a quoted continuation");
+        CHECK(t.get_bool("mcp_servers.mazemaker.enabled"), "mcp_servers survives a # in a quoted continuation");
+        CHECK(t.get_string("mcp_servers.mazemaker.url") == "http://127.0.0.1:8765/mcp", "the url survives");
+    }
+    {
+        Config t(parse_yaml(
+            "agent:\n"
+            "  system_prompt: \"First line\n"
+            "    This contains # literal text and closes here\"\n"
+            "memory:\n"
+            "  turn_recall: true\n"));
+        CHECK(t.get_bool("memory.turn_recall"), "memory survives a # in a double-quoted continuation");
+    }
+
+    // Comment lines inside a wrapped flow collection are not part of the value: a pure '#'
+    // line is skipped, and a mid-line '#' after a value is a comment — either way the
+    // collection stays intact and the keys below it survive.
+    {
+        Config t(parse_yaml(
+            "languages:\n"
+            "  cpp:\n"
+            "    keywords: [if, else,\n"
+            "      # a comment inside the flow\n"
+            "      return, break]  # trailing comment\n"
+            "    types: [int]\n"
+            "after: 1\n"));
+        const Json* kw = t.get_list("languages.cpp.keywords");
+        CHECK(kw && kw->type == Json::Arr && kw->arr.size() == 4,
+              "comment lines inside a wrapped list do not eat it");
+        if (kw && kw->arr.size() == 4) {
+            bool has_ret = false, has_brk = false;
+            for (const auto& w : kw->arr)
+                if (w && w->type == Json::Str) {
+                    if (w->str == "return") has_ret = true;
+                    if (w->str == "break") has_brk = true;
+                }
+            CHECK(has_ret && has_brk, "the tail after the comments is in the list");
+        }
+        CHECK(t.get_list("languages.cpp.types") != nullptr, "the key after the wrapped list survives");
+        CHECK(t.get_int("after") == 1, "keys after the whole block survive");
+    }
+
+    // A block scalar orphans its content: the parser must say so, not drop the rest silently.
+    {
+        bool threw = false;
+        try {
+            parse_yaml(
+                "agent:\n"
+                "  system_prompt: |\n"
+                "    line one\n"
+                "    line two\n"
+                "memory:\n"
+                "  turn_recall: true\n");
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(threw, "a block scalar throws instead of silently dropping the rest");
     }
 
     if (failures == 0) {

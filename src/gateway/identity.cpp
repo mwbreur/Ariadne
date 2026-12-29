@@ -12,7 +12,10 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
+#include <cerrno>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <fstream>
 #include <memory>
@@ -51,17 +54,31 @@ std::string slurp(const fs::path& p) {
 }
 
 bool write_file(const fs::path& p, const std::string& data, mode_t mode, std::string& error) {
-    const fs::path tmp = p.string() + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) { error = "cannot write " + tmp.string(); return false; }
-        f << data;
-        if (!f) { error = "cannot write " + tmp.string(); return false; }
+    const fs::path tmp = p.string() + ".tmp-" + std::to_string(::getpid());
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, mode);
+    if (fd < 0) { error = "cannot write " + tmp.string(); return false; }
+    size_t off = 0;
+    bool ok = true;
+    while (off < data.size()) {
+        const ssize_t n = ::write(fd, data.data() + off, data.size() - off);
+        if (n < 0) { if (errno == EINTR) continue; ok = false; break; }
+        off += static_cast<size_t>(n);
     }
-    ::chmod(tmp.c_str(), mode);
+    if (ok) ok = ::fchmod(fd, mode) == 0;
+    if (ok) ok = ::fsync(fd) == 0;
+    if (::close(fd) != 0) ok = false;
+    if (!ok) {
+        ::unlink(tmp.c_str());
+        error = "cannot write " + tmp.string();
+        return false;
+    }
     std::error_code ec;
     fs::rename(tmp, p, ec);
-    if (ec) { error = "cannot place " + p.string() + ": " + ec.message(); return false; }
+    if (ec) {
+        ::unlink(tmp.c_str());
+        error = "cannot place " + p.string() + ": " + ec.message();
+        return false;
+    }
     return true;
 }
 

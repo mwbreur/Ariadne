@@ -150,8 +150,11 @@ std::filesystem::path cache_path(const std::filesystem::path& cache_dir) {
 }
 
 Json load_all(const std::filesystem::path& file) {
-    const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
+    const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return json_obj();   // no cache yet: every server lists live
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { ::close(fd); return json_obj(); }
+    constexpr size_t kMaxCacheBytes = 16u << 20;
     std::string text;
     bool ok = true;
     char buf[16384];
@@ -163,6 +166,10 @@ Json load_all(const std::filesystem::path& file) {
             break;
         }
         if (n == 0) break;
+        if (static_cast<size_t>(n) > kMaxCacheBytes - std::min(text.size(), kMaxCacheBytes)) {
+            ok = false;
+            break;
+        }
         text.append(buf, static_cast<size_t>(n));
     }
     ::close(fd);

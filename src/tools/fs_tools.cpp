@@ -256,10 +256,10 @@ std::string fs_write(const Json& args) {
     } else {
         struct stat ls {};
         if (::lstat(path.c_str(), &ls) == 0 && S_ISLNK(ls.st_mode)) {   // dangling link: create what it points to, in place
-            const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+            const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0666);
             if (fd < 0) return jerr("cannot write " + path + ": " + errno_text());
             const bool wrote = write_all(fd, data.data(), data.size());
-            const std::string why = errno_text();
+            const std::string why = wrote ? "" : errno_text();
             if (::close(fd) != 0 || !wrote) return jerr("write failed on " + path + ": " + (wrote ? errno_text() : why));
             return ok();
         }
@@ -270,7 +270,7 @@ std::string fs_write(const Json& args) {
         return jerr("parent directory missing: " + dir.string() + nearest_sibling_hint(dir.string()));
 
     if (exists && !S_ISREG(st.st_mode)) {   // a device or fifo: no temp file, no rename
-        const int fd = ::open(target.c_str(), O_WRONLY | O_CLOEXEC | O_NOCTTY);
+        const int fd = ::open(target.c_str(), O_WRONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW);
         if (fd < 0) return jerr("cannot open " + path + ": " + errno_text());
         const bool wrote = write_all(fd, data.data(), data.size());
         const std::string why = errno_text();
@@ -343,16 +343,27 @@ std::string fs_read_raw(const std::string& path, std::size_t cap, std::string& e
     err.clear();
     if (path.empty()) { err = "path required"; return {}; }
     if (has_traversal_component(path)) { err = "path contains '..': " + path; return {}; }
+    // Open first with O_NONBLOCK|O_NOCTTY to eliminate stat->open TOCTOU and FIFO hangs.
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    if (fd < 0) { err = (errno == ENOENT ? "not found: " : "cannot open ") + path + (errno == ENOENT ? "" : ": " + errno_text()); return {}; }
     struct stat st {};
-    if (::stat(path.c_str(), &st) != 0) { err = "not found: " + path; return {}; }
-    if (!S_ISREG(st.st_mode)) { err = "cannot edit " + path + ": " + kind_of(st.st_mode); return {}; }
+    if (::fstat(fd, &st) != 0) {
+        const std::string why = errno_text();
+        ::close(fd);
+        err = "cannot stat " + path + ": " + why;
+        return {};
+    }
+    if (!S_ISREG(st.st_mode)) {
+        ::close(fd);
+        err = "cannot edit " + path + ": " + kind_of(st.st_mode);
+        return {};
+    }
     if (cap && static_cast<std::size_t>(st.st_size) > cap) {
+        ::close(fd);
         err = "too large to edit: " + path + " is " + std::to_string(st.st_size) +
               " bytes, the patch cap is " + std::to_string(cap);
         return {};
     }
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) { err = "cannot open " + path + ": " + errno_text(); return {}; }
     std::string data;
     std::vector<char> buf(64u << 10);
     bool first = true;
@@ -366,6 +377,11 @@ std::string fs_read_raw(const std::string& path, std::size_t cap, std::string& e
             return {};
         }
         if (r == 0) break;
+        if (cap && static_cast<std::size_t>(r) > cap - std::min(data.size(), cap)) {
+            ::close(fd);
+            err = "too large to edit: " + path + " exceeded patch cap of " + std::to_string(cap) + " bytes";
+            return {};
+        }
         if (first) {
             first = false;
             if (std::memchr(buf.data(), 0, std::min(static_cast<size_t>(r), kBinaryProbe))) {

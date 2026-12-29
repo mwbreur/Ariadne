@@ -185,8 +185,11 @@ bool has(const Kernels& k) {
     __builtin_cpu_init();
     if (&k == &kAvx512)
         return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-               __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("bmi2");
-    if (&k == &kAvx2) return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi");
+               __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("bmi2") &&
+               __builtin_cpu_supports("popcnt");
+    if (&k == &kAvx2)
+        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi") &&
+               __builtin_cpu_supports("popcnt");
 #else
     if (&k != &kScalar) return false;
 #endif

@@ -86,7 +86,7 @@ Prefetch Recaller::run(const std::string& query, const std::set<long>& in_window
     std::vector<Hit> knowledge, skills, chains, episodes, podfacts;
     std::set<long> seen(in_window);
     for (auto& h : mem_->recall(query, limit_)) {
-        if (in_window.count(h.id) || (h.score > 0 && h.score < kFloor)) {
+        if (in_window.count(h.id) || (h.score != 0 && h.score < kFloor)) {
             ++out.dropped;
             continue;
         }

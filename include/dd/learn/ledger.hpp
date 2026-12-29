@@ -42,6 +42,9 @@ public:
         uint64_t sync_errors = 0;   // failed fsync/fdatasync: the newest records may not be durable
     };
 
+    // Multi-instance shared mode: every Ariadne process shares the same ledger directory safely
+    // using short-lived per-operation kernel flock(2) on <dir>/LOCK (no userspace mutexes).
+    static std::unique_ptr<Ledger> open_shared(const std::filesystem::path& dir, LedgerOptions opt = {}, std::string* err = nullptr);
     // nullptr (and *err) when the directory cannot be used, or holds a snapshot from a newer version
     // (left untouched: learning stays off rather than damage it).
     static std::unique_ptr<Ledger> open(const std::filesystem::path& dir, LedgerOptions opt = {}, std::string* err = nullptr);
@@ -66,6 +69,7 @@ public:
     core::SnapCell<Stats>::Read snapshot() const { return cell_.read(); }
     Health health() const;
     const std::filesystem::path& dir() const { return dir_; }
+    bool is_shared() const { return shared_; }
     // Local-first: merge this ledger's journal into the main ledger at main_dir.
     // Returns true on success (main flock acquired, journal replayed, PENDING_MERGE removed).
     // Returns false if main is busy (another instance is merging) or on error.
@@ -75,6 +79,7 @@ public:
 
 private:
     Ledger() = default;
+    void catch_up_locked();   // shared mode: fold peer snapshots/records under <dir>/LOCK
     void maybe_compact();
     void note_health();   // writes <dir>/HEALTH when the error counters moved
 
@@ -86,6 +91,8 @@ private:
         FileLock& operator=(const FileLock&) = delete;
         ~FileLock();
     } lock_;
+    bool shared_ = false;
+    uint64_t last_seq_ = 0;
     std::filesystem::path dir_;
     LedgerOptions opt_;
     std::unique_ptr<Journal> journal_;

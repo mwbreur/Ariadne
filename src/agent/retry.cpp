@@ -44,6 +44,16 @@ WireFailure wire_failure(const WireResult& r) {
     // nobody asked for, and would do so after they had already moved on.
     if (r.cancelled) return WireFailure::Cancelled;
 
+    // Check explicit stream errors and HTTP error statuses even if a terminator ([DONE]) arrived,
+    // so an error payload followed by [DONE] is never silently reported as a successful empty reply.
+    if (r.refused) return WireFailure::Answer;
+    if (r.stream_error && !r.spoken) return WireFailure::Transient;
+    if (r.status >= 400 && r.code == 0) {
+        if (retryable_status(r.status) && !r.spoken) return WireFailure::Transient;
+        return WireFailure::Answer;
+    }
+    if (r.stream_error) return WireFailure::Answer;
+
     // The reader stopped at the stream's own terminator: the answer arrived, and curl's
     // abort code describes the reader, not the server. A re-send would duplicate the words.
     if (r.completed) return WireFailure::None;
@@ -54,7 +64,6 @@ WireFailure wire_failure(const WireResult& r) {
     // provider failing before its first token, which the taxonomy below already calls
     // worth one more send. After words were handed out it stays an answer: those words are
     // kept (the wire returns them as a wire_cut reply) and a re-send would say them twice.
-    if (r.refused) return WireFailure::Answer;
     if (r.stalled) return r.spoken ? WireFailure::Answer : WireFailure::Transient;
 
     if (r.code == 0) {   // curl reached the server and got a response line
@@ -62,13 +71,6 @@ WireFailure wire_failure(const WireResult& r) {
         // second send can get a different reply. A 400/401/501 is an answer about the
         // request, so it comes back identically.
         if (retryable_status(r.status) && !r.spoken) return WireFailure::Transient;
-        // An error chunk inside an otherwise-ok stream, with nothing handed to the caller yet,
-        // is the *provider* failing before the first token -- OpenRouter delivers it that way,
-        // in its own words ("Upstream error from <provider>: The response stream was interrupted
-        // and could not be recovered. Please retry the request."). The request was accepted and
-        // nothing was spoken, so a second send costs one pause and can differ. Once a delta has
-        // reached the caller it stays an answer: re-sending would hand the same words out twice.
-        if (r.stream_error && !r.spoken) return WireFailure::Transient;
         return r.status >= 400 || r.stream_error ? WireFailure::Answer : WireFailure::None;
     }
 

@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <stdexcept>
 
+#include <openssl/crypto.h>
+
 #include "dd/core/json.hpp"
 #include "dd/core/warmth.hpp"
 
@@ -64,7 +66,11 @@ ChatApi::ChatApi(ApiInfo info, std::string api_key, TurnRunner& runner, std::ato
       claim_(claim ? claim : &own_claim_) {}
 
 bool ChatApi::authorized(const net::Request& req) const {
-    return api_key_.empty() || req.header("authorization") == "Bearer " + api_key_;
+    if (api_key_.empty()) return true;
+    const std::string want = "Bearer " + api_key_;
+    const std::string got = req.header("authorization");
+    if (got.size() != want.size()) return false;
+    return CRYPTO_memcmp(got.data(), want.data(), want.size()) == 0;
 }
 
 // A bearer token on a cleartext connection is a secret the wire carries, not a secret the

@@ -94,13 +94,21 @@ public:
     // record cost; kHeld means nothing was recorded, so a caller must fail closed on it.
     Outcome insert(uint64_t digest, long long expires_at, long long now) {
         const uint64_t d = digest_of(digest);
-        // The base this write is measured from is published before any word carries its generation,
-        // so a reader that finds that word always has the base that produced it.
-        if (now - bases_[gen_.load(std::memory_order_acquire)].load(std::memory_order_acquire) >
-            kMaxLifeS / 2) {
-            const uint64_t next = (gen_.load(std::memory_order_relaxed) + 1) & (kGenerations - 1);
-            bases_[next].store(now, std::memory_order_release);
-            gen_.store(next, std::memory_order_release);
+        // Advance the base generation atomically (single winner via rebasing_ CAS) so racing
+        // threads never regress gen_ or overwrite an active generation's base.
+        const uint64_t cur_g = gen_.load(std::memory_order_acquire);
+        if (now - bases_[cur_g].load(std::memory_order_acquire) > kMaxLifeS / 2) {
+            bool expected = false;
+            if (rebasing_.compare_exchange_strong(expected, true, std::memory_order_acq_rel,
+                                                  std::memory_order_relaxed)) {
+                const uint64_t g0 = gen_.load(std::memory_order_acquire);
+                if (now - bases_[g0].load(std::memory_order_acquire) > kMaxLifeS / 2) {
+                    const uint64_t next = (g0 + 1) & (kGenerations - 1);
+                    bases_[next].store(now, std::memory_order_release);
+                    gen_.store(next, std::memory_order_release);
+                }
+                rebasing_.store(false, std::memory_order_release);
+            }
         }
         const uint64_t g = gen_.load(std::memory_order_acquire);
         const long long base = bases_[g].load(std::memory_order_acquire);
@@ -110,17 +118,35 @@ public:
             size_t empty = slots_;
             size_t soonest = slots_;
             uint64_t soonest_word = 0;
-            uint64_t soonest_offset = kMaxOffset + 1;
+            long long soonest_exp = 0;
+            bool have_soonest = false;
+            bool retry_same = false;
             for (size_t i = 0; i < slots_; ++i) {
                 const size_t s = (start + i) & (slots_ - 1);
                 const uint64_t w = cells_[s].load(std::memory_order_acquire);
                 if (w == 0) { empty = s; break; }
-                if (digest_of_w(w) == d) return Outcome::kAlready;
-                // The soonest-expiring mark this chain can see, kept while walking: displacement
-                // may pick only from here, so the chain stays contiguous for every lookup.
-                const uint64_t off = offset_of_w(w);
-                if (off < soonest_offset) { soonest_offset = off; soonest = s; soonest_word = w; }
+                const long long w_exp = bases_[gen_of_w(w)].load(std::memory_order_acquire) +
+                                        static_cast<long long>(offset_of_w(w)) * kUnitS;
+                if (digest_of_w(w) == d) {
+                    if (w_exp > now) return Outcome::kAlready;
+                    // Refresh an expired mark in place instead of staying permanently blocked.
+                    uint64_t expect = w;
+                    if (cells_[s].compare_exchange_strong(expect, word, std::memory_order_acq_rel,
+                                                          std::memory_order_relaxed))
+                        return Outcome::kNew;
+                    retry_same = true;
+                    break;
+                }
+                // Compare absolute expiry across generations so a new mark never looks older
+                // than an expired mark from the previous generation.
+                if (!have_soonest || w_exp < soonest_exp) {
+                    have_soonest = true;
+                    soonest_exp = w_exp;
+                    soonest = s;
+                    soonest_word = w;
+                }
             }
+            if (retry_same) continue;
             const size_t occupied = count_.load(std::memory_order_relaxed);
             // An empty slot inside the chain is taken while the table has room, even past `cap`:
             // the hard bound is the table (allocated once), so filling it is strictly better than
@@ -212,6 +238,7 @@ private:
     std::atomic<size_t> count_{0};
     std::atomic<long long> bases_[kGenerations];   // one base per generation, published before use
     std::atomic<uint64_t> gen_{0};
+    std::atomic<bool> rebasing_{false};
 };
 
 }   // namespace dd::core

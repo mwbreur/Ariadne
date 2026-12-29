@@ -9,6 +9,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "dd/core/fslock.hpp"
 #include "dd/core/json.hpp"
 #include "dd/core/par.hpp"
 #include "dd/know/text.hpp"
@@ -97,9 +98,11 @@ void MemoryCatalogue::save_cache() const {
                                                 {"label", std::make_shared<core::Json>(core::json_str(r.label))},
                                                 {"gist", std::make_shared<core::Json>(core::json_str(r.gist))}})) +
                 "\n";
-    const std::string tmp = cache_.string() + ".tmp";
-    ::unlink(tmp.c_str());   // a stale one from a crash: O_EXCL must win
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    const core::FileLock lk(core::lock_path_for(cache_));
+    if (!lk.held()) return;
+    const std::string tmp = cache_.string() + ".tmp-" + std::to_string(::getpid());
+    ::unlink(tmp.c_str());   // a stale one from a crashed same-pid run: O_EXCL must win
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return;
     const char* p = text.data();
     size_t left = text.size();
@@ -114,6 +117,7 @@ void MemoryCatalogue::save_cache() const {
         p += w;
         left -= static_cast<size_t>(w);
     }
+    ok = ok && ::fsync(fd) == 0;
     ok = ::close(fd) == 0 && ok;
     if (!ok || ::rename(tmp.c_str(), cache_.c_str()) != 0) ::unlink(tmp.c_str());
 }

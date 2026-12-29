@@ -262,15 +262,39 @@ bool admitted(const std::string& host) {
 void admit_configured_url(const std::string& url) {
     const std::string host = url_hostname(url);
     if (host.empty() || host == "metadata.google.internal" || host == "metadata.goog") return;
+    std::uint32_t ip = 0;
+    if (parse_ipv4(host, ip) && v4_is_link_local(ip)) return;   // never admit IMDS/link-local
     const std::vector<std::string>* cur = g_admitted.load(std::memory_order_acquire);
-    if (cur && std::find(cur->begin(), cur->end(), host) != cur->end()) return;
-    auto* next = new std::vector<std::string>(cur ? *cur : std::vector<std::string>{});
-    next->push_back(host);
-    g_admitted.store(next, std::memory_order_release);
+    for (;;) {
+        if (cur && std::find(cur->begin(), cur->end(), host) != cur->end()) return;
+        auto* next = new std::vector<std::string>(cur ? *cur : std::vector<std::string>{});
+        next->push_back(host);
+        if (g_admitted.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
+            return;
+        delete next;
+    }
 }
 
 // The name is resolved here and again by whoever connects: a caller that must not be rebound connects to the checked address.
 bool is_safe_url(const std::string& url) {
+    // Reject non-http(s) schemes (e.g. file://localhost/etc/passwd, gopher://, data:, javascript:).
+    const size_t sep = url.find("://");
+    if (sep != std::string::npos) {
+        std::string scheme = url.substr(0, sep);
+        for (char& c : scheme) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (scheme != "http" && scheme != "https") return false;
+    } else if (url.find(':') != std::string::npos && url.rfind("//", 0) != 0) {
+        const size_t colon = url.find(':');
+        const size_t slash = url.find('/');
+        if (slash == std::string::npos || colon < slash) {
+            std::string prefix = url.substr(0, colon);
+            bool all_alpha = !prefix.empty();
+            for (char c : prefix)
+                if (!std::isalpha(static_cast<unsigned char>(c)) && c != '+' && c != '-' && c != '.')
+                    all_alpha = false;
+            if (all_alpha) return false;
+        }
+    }
     std::string host = url_hostname(url);
     if (host.empty()) return false;
     if (host == "metadata.google.internal" || host == "metadata.goog") return false;

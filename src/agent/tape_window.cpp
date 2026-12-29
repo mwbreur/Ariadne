@@ -23,29 +23,45 @@ std::string squash(const std::string& s) {
     }
     return o;
 }
+std::string to_lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+long parse_pos_after(const std::string& t, const std::string& key, size_t from = 0) {
+    const size_t k = t.find(key, from);
+    if (k == std::string::npos) return -1;
+    const size_t b = k + key.size();
+    size_t e = b;
+    while (e < t.size() && std::isdigit(static_cast<unsigned char>(t[e]))) ++e;
+    if (e == b) return -1;
+    char* end = nullptr;
+    const long v = std::strtol(t.substr(b, e - b).c_str(), &end, 10);
+    return (end && *end == '\0' && v >= 0) ? v : -1;
+}
+
+constexpr const char* kCollapseMarker = " — the tape window was adjusted directly; the steps above collapsed.";
+
+bool is_collapse_note(const core::Message& m) {
+    return m.role == "user" && m.content.find(kCollapseMarker) != std::string::npos;
+}
 }  // namespace
 
 // ---- the server's refusal for the window ----
 // One parser for the shapes the servers and proxies emit. The engine's compaction
 // and this window read the same numbers, so they live in one place.
 bool parse_window_refusal(const std::string& what, long* prompt, long* window) {
-    const std::string t = squash(what);
+    const std::string t = to_lower(squash(what));
     if (t.empty()) return false;
     long p = -1, w = -1;
 
     // limbo's K/V pool: "the prompt needs 5888 positions, the K/V pool holds 4096
     // positions in all and the other slots take 1024 of them"
     if (t.find("the prompt needs ") != std::string::npos && t.find("positions") != std::string::npos &&
-        t.find("holds") != std::string::npos) {
-        const size_t k = t.find("the prompt needs ");
-        size_t e = k + std::string("the prompt needs ").size();
-        while (e < t.size() && std::isdigit(static_cast<unsigned char>(t[e]))) ++e;
-        p = e > k + 17 ? std::atol(t.substr(k + 17, e - k - 17).c_str()) : 0;
-        const size_t h = t.find("holds ");
-        e = h == std::string::npos ? 0 : h + 6;
-        const size_t b = e;
-        while (e < t.size() && std::isdigit(static_cast<unsigned char>(t[e]))) ++e;
-        w = e > b ? std::atol(t.substr(b, e - b).c_str()) : 0;
+        t.find("holds ") != std::string::npos) {
+        p = parse_pos_after(t, "the prompt needs ");
+        const long total = parse_pos_after(t, "k/v pool holds ");
+        w = total >= 0 ? total : parse_pos_after(t, "holds ");
         if (p > 0 && w > 0) {
             if (prompt) *prompt = p;
             if (window) *window = w;
@@ -55,24 +71,8 @@ bool parse_window_refusal(const std::string& what, long* prompt, long* window) {
 
     // limbo's window refusal: "the prompt has 16384 tokens, the context holds 8192"
     {
-        const std::string k1 = "the prompt has ";
-        const std::string k2 = "context holds ";
-        const size_t a = t.find(k1);
-        if (a != std::string::npos) {
-            size_t e = a + k1.size();
-            const size_t b = e;
-            while (e < t.size() && std::isdigit(static_cast<unsigned char>(t[e]))) ++e;
-            if (e > b) {
-                p = std::atol(t.substr(b, e - b).c_str());
-                const size_t c = t.find(k2, a);
-                if (c != std::string::npos) {
-                    e = c + k2.size();
-                    const size_t d = e;
-                    while (e < t.size() && std::isdigit(static_cast<unsigned char>(t[e]))) ++e;
-                    if (e > d) w = std::atol(t.substr(d, e - d).c_str());
-                }
-            }
-        }
+        p = parse_pos_after(t, "the prompt has ");
+        w = parse_pos_after(t, "context holds ");
         if (p > 0 && w > 0) {
             if (prompt) *prompt = p;
             if (window) *window = w;
@@ -83,19 +83,16 @@ bool parse_window_refusal(const std::string& what, long* prompt, long* window) {
     // A provider's: "request exceeds the context window: prompt (N tokens) ... in
     // the context (M)".
     if (t.find("exceeds the context window") != std::string::npos ||
+        t.find("maximum context length") != std::string::npos ||
+        t.find("too long") != std::string::npos ||
+        t.find("too large") != std::string::npos ||
         (t.find("context window") != std::string::npos && t.find("token") != std::string::npos)) {
-        const auto digits_after = [&](const std::string& key) -> long {
-            const size_t k = t.find(key);
-            if (k == std::string::npos) return -1;
-            const size_t b = k + key.size();
-            size_t e = b;
-            while (e < t.size() && std::isdigit(static_cast<unsigned char>(t[e]))) ++e;
-            return e > b ? std::atol(t.substr(b, e - b).c_str()) : -1;
-        };
-        p = digits_after("prompt (");
-        w = digits_after("in the context (");
-        if (p < 0) p = digits_after("prompt is ");
-        if (w < 0) w = digits_after("context is ");
+        p = parse_pos_after(t, "prompt (");
+        if (p < 0) p = parse_pos_after(t, "request (");
+        if (p < 0) p = parse_pos_after(t, "prompt is ");
+        w = parse_pos_after(t, "in the context (");
+        if (w < 0) w = parse_pos_after(t, "context size (");
+        if (w < 0) w = parse_pos_after(t, "context is ");
         if (p >= 0 && w > 0) {
             if (prompt) *prompt = p;
             if (window) *window = w;
@@ -110,7 +107,12 @@ void TapeWindow::push(core::Message m) { items_.push_back(std::move(m)); }
 
 long TapeWindow::estimate() const {
     long n = 0;
-    for (const auto& m : items_) n += static_cast<long>(m.content.size()) / 4;
+    for (const auto& m : items_) {
+        n += static_cast<long>(m.content.size() + m.reasoning.size()) / 4 + 4;
+        for (const auto& tc : m.tool_calls)
+            n += static_cast<long>(tc.name.size() + tc.arguments.size()) / 4 + 8;
+        n += static_cast<long>(m.images.size()) * 256;
+    }
     return n;
 }
 
@@ -118,7 +120,7 @@ long TapeWindow::limit() const {
     // A refusal at the edge means the prompt left the answer no room, so a sized
     // window aims under the server's by a margin rather than at it. The next
     // refusal re-sizes and adjusts again; the margin is self-correcting.
-    return window_ > 0 ? window_ - 1024 : 0;
+    return window_ > 0 ? std::max(0L, window_ - 1024) : 0;
 }
 
 bool TapeWindow::on_refusal(const std::string& what) {
@@ -144,17 +146,24 @@ bool TapeWindow::adjust() {
     // live tail.
     std::vector<std::string> gone_names;
     std::size_t steps = 0;
+    std::size_t prior_steps = 0;
     for (size_t i = 1; i < tail; ++i) {
+        if (is_collapse_note(items_[i])) {
+            const long prev = parse_pos_after(items_[i].content, "The session ran ");
+            if (prev > 0) prior_steps += static_cast<size_t>(prev);
+            continue;
+        }
         if (items_[i].role == "user") continue;
         if (items_[i].role == "assistant")
             for (const auto& tc : items_[i].tool_calls) gone_names.push_back(tc.name);
         ++steps;
     }
     if (steps == 0) return false;
+    const std::size_t total_steps = prior_steps + steps;
 
-    // The line that names what ran: the collapse's only statement.
-    std::string line = "The session ran " + std::to_string(steps) + " step";
-    if (steps != 1) line += "s";
+    // The line that names what ran: merges any prior collapse note into one line so notes never stack.
+    std::string line = "The session ran " + std::to_string(total_steps) + " step";
+    if (total_steps != 1) line += "s";
     if (!gone_names.empty()) {
         line += " (tools: ";
         for (size_t i = 0; i < gone_names.size(); ++i) {
@@ -163,7 +172,7 @@ bool TapeWindow::adjust() {
         }
         line += ")";
     }
-    line += " — the tape window was adjusted directly; the steps above collapsed.";
+    line += kCollapseMarker;
 
     std::vector<core::Message> next;
     next.reserve(n - steps + 1);
@@ -173,7 +182,7 @@ bool TapeWindow::adjust() {
     note.content = std::move(line);
     next.push_back(std::move(note));
     for (size_t i = 1; i < tail; ++i)
-        if (items_[i].role == "user") next.push_back(items_[i]);
+        if (items_[i].role == "user" && !is_collapse_note(items_[i])) next.push_back(items_[i]);
     for (size_t i = tail; i < n; ++i) next.push_back(items_[i]);
     items_ = std::move(next);
     return true;

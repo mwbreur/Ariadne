@@ -675,14 +675,19 @@ int Canvas::title_right(int right, int y, const std::string& label, Style label_
 }
 
 void Canvas::blit(const Canvas& src, int sy, int dx, int dy, int rows) {
-    const int cols = std::min(src.w(), w_ - dx);
+    const int sx0 = std::max(0, -dx);
+    const int dx0 = std::max(0, dx);
+    const int cols = std::min(src.w() - sx0, w_ - dx0);
     if (cols <= 0) return;
     for (int r = 0; r < rows; ++r) {
         const int ty = dy + r, fy = sy + r;
         if (ty < 0 || ty >= h_ || fy < 0 || fy >= src.h()) continue;
-        for (int i = 0; i < cols; ++i) ref(dx + i, ty) = src.at(i, fy);
-        if (cp_width(ref(dx + cols - 1, ty).ch) == 2 && (dx + cols >= w_ || cols < src.w()))
-            ref(dx + cols - 1, ty).ch = U' ';
+        // Clear any split wide glyph at the left or right blit edge.
+        if (dx0 > 0 && cp_width(ref(dx0 - 1, ty).ch) == 2) ref(dx0 - 1, ty).ch = U' ';
+        if (dx0 + cols < w_ && ref(dx0 + cols, ty).ch == 0) ref(dx0 + cols, ty).ch = U' ';
+        for (int i = 0; i < cols; ++i) ref(dx0 + i, ty) = src.at(sx0 + i, fy);
+        if (cp_width(ref(dx0 + cols - 1, ty).ch) == 2 && (dx0 + cols >= w_ || sx0 + cols < src.w()))
+            ref(dx0 + cols - 1, ty).ch = U' ';
     }
 }
 
@@ -743,6 +748,7 @@ bool is_complex_script(char32_t c) {
 }  // namespace
 
 std::string Frame::present(bool truecolor) {
+    if (w_ <= 0 || h_ <= 0) return {};
     std::string head;
     if (full_ || prev_.size() != cells_.size()) {
         prev_.assign(cells_.size(), Cell{kSentinel, Style{}});
@@ -791,7 +797,7 @@ std::string Frame::present(bool truecolor) {
         }
         if (styled) out += "\x1b[0m";
     }
-    std::memcpy(prev_.data(), cells_.data(), n * sizeof(Cell));
+    if (n > 0) std::memcpy(prev_.data(), cells_.data(), n * sizeof(Cell));
 
     size_t bytes = head.size();
     for (const auto& r : rows) bytes += r.size();
@@ -1660,12 +1666,19 @@ size_t highlight_code(const std::string& row, size_t start, const Theme& th, std
             const bool call = after < row.size() && row[after] == '(';
             Style st{th.text};
             const std::string_view w(row.data() + pos, e - pos);
+            char low_buf[64];
+            std::string_view wlow = w;
+            if (w.size() <= sizeof low_buf) {
+                for (size_t k = 0; k < w.size(); ++k)
+                    low_buf[k] = static_cast<char>(std::tolower(static_cast<unsigned char>(w[k])));
+                wlow = std::string_view(low_buf, w.size());
+            }
             const bool key = g.keys_are_types && after < row.size() &&
                              (row[after] == ':' || row[after] == '=');
-            if (has(g.keywords, w)) st = Style{code_color(th, g, CodeTok::Keyword, th.code_kw), kNone, kBold};
+            if (has(g.keywords, w) || has(g.keywords, wlow)) st = Style{code_color(th, g, CodeTok::Keyword, th.code_kw), kNone, kBold};
             else if (key) st = Style{code_color(th, g, CodeTok::Type, th.code_ty), kNone, kBold};
-            else if (has(g.builtins, w)) st = Style{code_color(th, g, CodeTok::Builtin, th.code_ty), kNone, kBold};
-            else if (has(g.types, w)) st = Style{code_color(th, g, CodeTok::Type, th.code_ty), kNone, kBold};
+            else if (has(g.builtins, w) || has(g.builtins, wlow)) st = Style{code_color(th, g, CodeTok::Builtin, th.code_ty), kNone, kBold};
+            else if (has(g.types, w) || has(g.types, wlow)) st = Style{code_color(th, g, CodeTok::Type, th.code_ty), kNone, kBold};
             else if (call) st = Style{code_color(th, g, CodeTok::Func, th.code_fn), kNone, kBold};
             else if (g.capital_is_type && e - pos > 1 && row[pos] >= 'A' && row[pos] <= 'Z')
                 st = Style{code_color(th, g, CodeTok::Type, th.code_ty), kNone, kBold};

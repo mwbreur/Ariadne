@@ -9,6 +9,7 @@
 #include <curl/curl.h>
 
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -220,10 +221,13 @@ Reply DeviceGateway::command(const std::string& body, const std::string& bearer,
             const std::string nonce = str_of(core::json_get(*e2e, "nonce"));
             const auto proof = crypto::unb64(str_of(core::json_get(*e2e, "proof")));
             const auto nonce_raw = crypto::unb64(nonce);
-            if (!ts || ts->type != Json::Num || !proof || !nonce_raw || nonce_raw->size() < 16)
+            if (!ts || ts->type != Json::Num || !std::isfinite(ts->num) || !proof || !nonce_raw || nonce_raw->size() < 16)
                 return reply(400, jerr("e2e: ts, nonce (16+ bytes) and proof are required"));
+            if (ts->num < -9e18 || ts->num > 9e18)
+                return reply(401, jerr("e2e: invalid timestamp", "skew"));
             const long long t = static_cast<long long>(ts->num);
-            if (std::llabs(t - now_s()) > kSkewS) return reply(401, jerr("e2e: the clocks differ by more than five minutes", "skew"));
+            const long long now = now_s();
+            if (t < now - kSkewS || t > now + kSkewS) return reply(401, jerr("e2e: the clocks differ by more than five minutes", "skew"));
             std::optional<Device> who;
             std::string token_hash;
             for (auto& d : devices_.list()) {
@@ -303,7 +307,8 @@ Json DeviceGateway::dispatch(const std::string& cmd, const Json& args, const Dev
     }
     if (cmd == "kill") {
         Json o = core::json_obj();
-        if (!session_id.empty()) mark_killed(session_id);
+        if (session_id.empty()) return jerr("kill requires an active e2e session", "e2e_required");
+        mark_killed(session_id);
         core::obj_set(o, "destroyed", core::json_str(session_id));
         return o;
     }
@@ -433,6 +438,7 @@ std::string html_escape(const std::string& s) {
         if (c == '<') o += "&lt;";
         else if (c == '>') o += "&gt;";
         else if (c == '&') o += "&amp;";
+        else if (c == '"') o += "&quot;";
         else if (c == '\'') o += "&#39;";
         else o += c;
     }

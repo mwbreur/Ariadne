@@ -124,7 +124,12 @@ public:
       // payload, so writing it before publishing is safe.
       if (slot_[i].word.compare_exchange_strong(free_word, detail::writing_word(seq),
                                                 std::memory_order_acq_rel, std::memory_order_relaxed)) {
-        slot_[i].payload = std::forward<P>(payload);   // ours: the CAS took the slot before this move
+        try {
+          slot_[i].payload = std::forward<P>(payload);   // ours: the CAS took the slot before this move
+        } catch (...) {
+          slot_[i].word.store(detail::kFreeWord, std::memory_order_release);
+          throw;
+        }
         slot_[i].word.store(detail::published_word(seq), std::memory_order_release);
         return true;
       }
@@ -146,7 +151,12 @@ public:
       if (!slot_[i].word.compare_exchange_strong(w, detail::kTakenWord,
                                                  std::memory_order_acquire, std::memory_order_relaxed))
         continue;   // someone else took this payload, or a newer one landed in the slot
-      got.emplace_back(detail::seq_of(w), std::move(slot_[i].payload));   // ours: the CAS pinned the word we read
+      try {
+        got.emplace_back(detail::seq_of(w), std::move(slot_[i].payload));   // ours: the CAS pinned the word we read
+      } catch (...) {
+        slot_[i].word.store(detail::kFreeWord, std::memory_order_release);
+        throw;
+      }
       slot_[i].word.store(detail::kFreeWord, std::memory_order_release);
     }
     std::sort(got.begin(), got.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -187,7 +197,12 @@ public:
     if (!slot_[static_cast<size_t>(best)].word.compare_exchange_strong(
             want, detail::kTakenWord, std::memory_order_acquire, std::memory_order_relaxed))
       return false;   // the slot moved underneath the scan; the next scan sees the newer payload
-    out = std::move(slot_[static_cast<size_t>(best)].payload);
+    try {
+      out = std::move(slot_[static_cast<size_t>(best)].payload);
+    } catch (...) {
+      slot_[static_cast<size_t>(best)].word.store(detail::kFreeWord, std::memory_order_release);
+      throw;
+    }
     slot_[static_cast<size_t>(best)].word.store(detail::kFreeWord, std::memory_order_release);
     if (stamp_out) *stamp_out = best_seq;
     return true;

@@ -295,6 +295,9 @@ fs::path hf_hub_dir() {
 }
 
 fs::path local_model_file(const std::string& repo, const std::string& file, const Paths& paths) {
+    if (repo.find("..") != std::string::npos || file.find("..") != std::string::npos ||
+        (!file.empty() && file[0] == '/') || file.find('\0') != std::string::npos)
+        return {};
     std::string dir = repo;
     for (size_t p = dir.find('/'); p != std::string::npos; p = dir.find('/', p + 2)) dir.replace(p, 1, "--");
     return paths.models() / dir / file;
@@ -431,7 +434,8 @@ struct Gguf {
         return s;
     }
     // The value as text for scalars; arrays and unknown types are skipped (or end the scan).
-    std::string value(uint32_t kind) {
+    std::string value(uint32_t kind, int depth = 0) {
+        if (depth > 8) { ok = false; return ""; }
         switch (kind) {
             case 0: return std::to_string(get<uint8_t>());
             case 1: return std::to_string(get<int8_t>());
@@ -445,7 +449,7 @@ struct Gguf {
             case 9: {
                 const uint32_t elem = get<uint32_t>();
                 const uint64_t count = get<uint64_t>();
-                for (uint64_t i = 0; ok && i < count; ++i) (void)value(elem);
+                for (uint64_t i = 0; ok && i < count; ++i) (void)value(elem, depth + 1);
                 return "";
             }
             case 10: return std::to_string(get<uint64_t>());
