@@ -889,3 +889,8 @@ Not another framework that hides its own execution.
   <br><br>
   <em>Build the substrate. Measure the frontier. Keep the system understandable.</em>
 </p>
+
+## Security
+
+Please see [SECURITY.md](SECURITY.md) for private vulnerability reporting and safe-testing guidance.
+
